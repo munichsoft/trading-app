@@ -190,3 +190,149 @@ async def test_auth_lifecycle_isolates_multi_user_sessions_and_streams_chat(tmp_
         assert "widget" in kinds
         assert "token" in kinds
         assert kinds[-1] == "done"
+
+
+@pytest.mark.asyncio
+async def test_portfolio_endpoint_discovers_accessible_portfolios_via_scalable_mcp_names(tmp_path):
+    class MultiPortfolioMcpBackend:
+        async def list_tools(self) -> list[McpToolSpec]:
+            return [
+                McpToolSpec(name="list_accessible_portfolios", description="List", input_schema={}),
+                McpToolSpec(name="get_portfolio_overview", description="Overview", input_schema={}),
+                McpToolSpec(name="get_portfolio_cash_breakdown", description="Cash", input_schema={}),
+                McpToolSpec(name="get_portfolio_holdings", description="Holdings", input_schema={}),
+            ]
+
+        async def call_tool(self, name: str, arguments: dict) -> object:
+            if name == "list_accessible_portfolios":
+                return {"portfolios": [{"id": "p_empty", "name": "Broker 2"}, {"id": "p_main", "name": "Broker"}]}
+            pid = arguments.get("portfolio_id")
+            if pid == "p_empty":
+                if name == "get_portfolio_overview":
+                    return {"valuation": {"total": 0.0}}
+                if name == "get_portfolio_cash_breakdown":
+                    return {"cash_balance": 0.0}
+                return {"holdings": []}
+            if pid == "p_main":
+                if name == "get_portfolio_overview":
+                    return {"valuation": {"total": 8500.0, "securities": 7500.0, "crypto": 0.0}}
+                if name == "get_portfolio_cash_breakdown":
+                    return {"cash_balance": 1000.0, "buying_power": 1000.0}
+                if name == "get_portfolio_holdings":
+                    return {
+                        "holdings": [
+                            {
+                                "name": "Broadcom",
+                                "isin": "US11135F1012",
+                                "quantity": 5,
+                                "fifo_price": 300.0,
+                                "quote_mid_price": 320.0,
+                                "valuation": 1600.0,
+                            }
+                        ]
+                    }
+            return {}
+
+    settings = Settings(
+        GEMINI_API_KEY="fake-gemini-key",
+        SESSION_SECRET="test-session-secret-123",
+        PUBLIC_APP_URL="http://localhost:3000",
+    )
+    oauth = ScalableOAuthClient(http_client=httpx.AsyncClient(transport=_mock_oauth_transport()))
+    store = SessionStore(secret_key=settings.session_secret, db_path=tmp_path / "sessions2.db")
+    toolkit = ResearchToolkit(data_provider=FakeMarketProvider(), gemini_api_key="fake-gemini-key")
+
+    app = create_app(
+        settings=settings,
+        session_store=store,
+        oauth_client=oauth,
+        toolkit=toolkit,
+        llm_backend=FakeLlm(),
+        mcp_backend_factory=lambda token: MultiPortfolioMcpBackend(),
+    )
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        from urllib.parse import parse_qs, urlparse
+
+        login_res = await client.get("/api/auth/scalable/login", follow_redirects=False)
+        state = parse_qs(urlparse(login_res.headers["location"]).query)["state"][0]
+        await client.get(f"/api/auth/scalable/callback?code=c1&state={state}", follow_redirects=False)
+
+        port_res = await client.get("/api/portfolio")
+        assert port_res.status_code == 200
+        body = port_res.json()
+        assert body["total_valuation"] == 8500.0
+        assert body["cash_balance"] == 1000.0
+        assert len(body["holdings"]) == 1
+        assert body["holdings"][0]["name"] == "Broadcom"
+        assert body["holdings"][0]["target_5pct_price"] == 315.0
+
+
+@pytest.mark.asyncio
+async def test_portfolio_endpoint_surfaces_broker_errors_and_supports_camelcase_portfolio_id(tmp_path):
+    class SchemaAndErrorBackend:
+        def __init__(self, fail_expired: bool = False) -> None:
+            self.fail_expired = fail_expired
+
+        async def list_tools(self) -> list[McpToolSpec]:
+            schema_camel = {"type": "object", "properties": {"portfolioId": {"type": "string"}}}
+            return [
+                McpToolSpec(name="list_accessible_portfolios", description="List", input_schema={}),
+                McpToolSpec(name="get_portfolio_overview", description="Overview", input_schema=schema_camel),
+                McpToolSpec(name="get_portfolio_holdings", description="Holdings", input_schema=schema_camel),
+            ]
+
+        async def call_tool(self, name: str, arguments: dict) -> object:
+            if self.fail_expired:
+                from trading_gpt.broker.mcp_adapter import UnauthorizedTokenError
+
+                raise UnauthorizedTokenError("Scalable session expired")
+            if name == "list_accessible_portfolios":
+                return {"portfolios": [{"portfolioId": "p_camel"}]}
+            if arguments.get("portfolioId") == "p_camel":
+                if name == "get_portfolio_overview":
+                    return {"totalValuation": 2500.0}
+                if name == "get_portfolio_holdings":
+                    return {
+                        "holdings": [
+                            {"name": "Alphabet", "isin": "US02079K3059", "quantity": 10, "fifo_price": 150.0, "quote_mid_price": 165.0}
+                        ]
+                    }
+            return {}
+
+    settings = Settings(
+        GEMINI_API_KEY="fake-gemini-key",
+        SESSION_SECRET="test-session-secret-123",
+        PUBLIC_APP_URL="http://localhost:3000",
+    )
+    oauth = ScalableOAuthClient(http_client=httpx.AsyncClient(transport=_mock_oauth_transport()))
+    store = SessionStore(secret_key=settings.session_secret, db_path=tmp_path / "sessions3.db")
+    toolkit = ResearchToolkit(data_provider=FakeMarketProvider(), gemini_api_key="fake-gemini-key")
+
+    backend_instance = SchemaAndErrorBackend(fail_expired=False)
+    app = create_app(
+        settings=settings,
+        session_store=store,
+        oauth_client=oauth,
+        toolkit=toolkit,
+        llm_backend=FakeLlm(),
+        mcp_backend_factory=lambda token: backend_instance,
+    )
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        from urllib.parse import parse_qs, urlparse
+
+        login_res = await client.get("/api/auth/scalable/login", follow_redirects=False)
+        state = parse_qs(urlparse(login_res.headers["location"]).query)["state"][0]
+        await client.get(f"/api/auth/scalable/callback?code=c1&state={state}", follow_redirects=False)
+
+        ok_res = await client.get("/api/portfolio")
+        assert ok_res.status_code == 200
+        assert ok_res.json()["holdings"][0]["name"] == "Alphabet"
+
+        backend_instance.fail_expired = True
+        err_res = await client.get("/api/portfolio")
+        assert err_res.status_code == 401
+

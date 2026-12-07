@@ -23,6 +23,9 @@ from trading_gpt.agent.orchestrator import (
     GeminiLlmBackend,
     LlmBackend,
     build_portfolio_summary,
+    extract_list_items,
+    merge_portfolio_summaries,
+    pick_str,
 )
 from trading_gpt.auth.scalable_oauth import (
     OAuthError,
@@ -31,8 +34,13 @@ from trading_gpt.auth.scalable_oauth import (
     generate_pkce_verifier,
 )
 from trading_gpt.auth.session_store import PendingAuthState, SessionStore
-from trading_gpt.broker.mcp_adapter import McpBackend, NullBrokerPort, ScalableMcpAdapter
-from trading_gpt.broker.port import BrokerPort, BrokerSuccess
+from trading_gpt.broker.mcp_adapter import (
+    McpBackend,
+    McpToolSpec,
+    NullBrokerPort,
+    ScalableMcpAdapter,
+)
+from trading_gpt.broker.port import BrokerError, BrokerPort, BrokerSuccess
 from trading_gpt.config import REPO_ROOT, Settings, get_settings
 from trading_gpt.tools.research import ResearchToolkit
 
@@ -59,6 +67,32 @@ def _extract_client_ip(request: Request) -> str:
     if real_ip:
         return real_ip
     return request.client.host if request.client else "unknown"
+
+
+def _extract_portfolio_ids(raw: Any) -> list[str]:
+    """Extract accessible portfolio IDs from Scalable MCP list_accessible_portfolios payloads."""
+    items = extract_list_items(raw, "portfolios", "items", "accounts", "results", "data")
+    ids: list[str] = []
+    for item in items:
+        if isinstance(item, str) and item.strip():
+            ids.append(item.strip())
+        else:
+            pid = pick_str(item, "id", "portfolio_id", "portfolioId", "accountId", "account_id")
+            if pid:
+                ids.append(pid)
+    return ids
+
+
+def _candidate_portfolio_args(tool_spec: McpToolSpec | None, portfolio_id: str | None) -> list[dict[str, Any]]:
+    """Return ordered candidate query argument dicts matching the tool schema parameter name."""
+    if not portfolio_id:
+        return [{}]
+    schema = tool_spec.input_schema if tool_spec and isinstance(tool_spec.input_schema, dict) else {}
+    props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+    for key in ("portfolio_id", "portfolioId", "id", "account_id", "accountId"):
+        if key in props:
+            return [{key: portfolio_id}, {}]
+    return [{"portfolio_id": portfolio_id}, {"portfolioId": portfolio_id}, {}]
 
 
 def create_app(
@@ -250,22 +284,48 @@ def create_app(
             raise HTTPException(status_code=401, detail="Connect your Scalable Capital account first.")
 
         tools = await broker.list_allowed_tools()
-        names = {t.name for t in tools}
+        tool_map = {t.name: t for t in tools}
+        errors: list[BrokerError] = []
+        success_count = 0
 
-        async def _call_first(candidates: list[str]) -> dict[str, Any]:
+        async def _call_first(candidates: list[str], portfolio_id: str | None = None) -> dict[str, Any]:
+            nonlocal success_count
             for cand in candidates:
-                if cand in names:
-                    res = await broker.call_tool(cand, {})
-                    if isinstance(res, BrokerSuccess) and isinstance(res.data, dict):
-                        return res.data
+                if cand not in tool_map:
+                    continue
+                for args in _candidate_portfolio_args(tool_map[cand], portfolio_id):
+                    res = await broker.call_tool(cand, args)
+                    if isinstance(res, BrokerSuccess):
+                        success_count += 1
+                        if isinstance(res.data, dict):
+                            return res.data
+                        return {"result": res.data}
+                    if isinstance(res, BrokerError):
+                        errors.append(res)
+                        if res.code == "token_expired":
+                            return {}
             return {}
 
-        overview_raw, cash_raw, holdings_raw = await asyncio.gather(
-            _call_first(["broker_overview", "overview"]),
-            _call_first(["broker_cash_breakdown", "cash_breakdown"]),
-            _call_first(["broker_holdings", "holdings"]),
+        portfolios_raw = await _call_first(
+            ["list_accessible_portfolios", "broker_portfolios", "get_portfolios", "portfolios"]
         )
-        return build_portfolio_summary(overview_raw, cash_raw, holdings_raw)
+        portfolio_ids = _extract_portfolio_ids(portfolios_raw)
+        targets: list[str | None] = list(portfolio_ids) if portfolio_ids else [None]
+
+        async def _fetch_portfolio(pid: str | None) -> dict[str, Any]:
+            overview_raw, cash_raw, holdings_raw = await asyncio.gather(
+                _call_first(["get_portfolio_overview", "broker_overview", "overview"], pid),
+                _call_first(["get_portfolio_cash_breakdown", "broker_cash_breakdown", "cash_breakdown"], pid),
+                _call_first(["get_portfolio_holdings", "broker_holdings", "holdings"], pid),
+            )
+            return build_portfolio_summary(overview_raw, cash_raw, holdings_raw)
+
+        summaries = await asyncio.gather(*[_fetch_portfolio(pid) for pid in targets])
+        if any(err.code == "token_expired" for err in errors):
+            raise HTTPException(status_code=401, detail="Scalable Capital session expired. Please reconnect.")
+        if errors and success_count == 0:
+            raise HTTPException(status_code=502, detail=errors[0].message)
+        return merge_portfolio_summaries(list(summaries))
 
     @app.post("/api/chat")
     async def chat_stream(body: ChatRequest, request: Request) -> StreamingResponse:

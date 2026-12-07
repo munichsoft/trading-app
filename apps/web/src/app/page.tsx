@@ -7,6 +7,7 @@ import {
   Bot,
   Briefcase,
   Check,
+  ChevronDown,
   Copy,
   Link2,
   LogOut,
@@ -15,6 +16,7 @@ import {
   ShieldAlert,
   Sparkles,
   Square,
+  Terminal,
   User,
 } from "lucide-react";
 
@@ -28,11 +30,47 @@ import {
   streamChatTurn,
 } from "@/lib/chatClient";
 import type { ChatMessage, HealthStatus, ScalableStatus, WidgetPayload } from "@/lib/types";
+import {
+  formatActivitySummaryText,
+  markAllToolsStopped,
+  markToolResultDone,
+  partitionMessageWidgets,
+  summarizeToolActivity,
+  type ToolActivityItem,
+} from "@/lib/widgetHelpers";
+
+function ToolPillList({
+  tools,
+  keyPrefix,
+}: {
+  tools: readonly ToolActivityItem[];
+  keyPrefix: string;
+}): ReactNode {
+  return (
+    <div className="flex flex-wrap gap-1.5">
+      {tools.map((t, idx) => (
+        <span
+          key={`${keyPrefix}-${t.name}-${idx}`}
+          className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
+            t.done
+              ? t.ok
+                ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                : "border-rose-500/30 bg-rose-500/10 text-rose-300"
+              : "animate-pulse border-sky-500/30 bg-sky-500/10 text-sky-200"
+          }`}
+        >
+          {t.source === "scalable_mcp" ? "MCP: " : ""}
+          {t.name}
+        </span>
+      ))}
+    </div>
+  );
+}
 
 interface UiMessage extends ChatMessage {
   id: string;
   widgets: WidgetPayload[];
-  tools: { name: string; source: "research" | "scalable_mcp"; done: boolean; ok?: boolean }[];
+  tools: ToolActivityItem[];
   stages: string[];
   statusText?: string;
 }
@@ -157,6 +195,13 @@ export default function TradingGptPage(): ReactNode {
   function handleStop(): void {
     abortRef.current?.abort();
     abortRef.current = null;
+    setMessages((prev) =>
+      prev.map((m) => ({
+        ...m,
+        statusText: undefined,
+        tools: markAllToolsStopped(m.tools),
+      })),
+    );
     setIsStreaming(false);
   }
 
@@ -250,9 +295,7 @@ export default function TradingGptPage(): ReactNode {
               case "tool_result":
                 return {
                   ...m,
-                  tools: m.tools.map((t) =>
-                    t.name === ev.tool && !t.done ? { ...t, done: true, ok: ev.ok } : t,
-                  ),
+                  tools: markToolResultDone(m.tools, ev.tool, ev.ok),
                 };
               case "widget":
                 return { ...m, widgets: [...m.widgets, ev.widget] };
@@ -262,18 +305,24 @@ export default function TradingGptPage(): ReactNode {
                 return {
                   ...m,
                   statusText: undefined,
+                  tools: markAllToolsStopped(m.tools),
                   content: m.content
                     ? `${m.content}\n\n[Error: ${ev.message}]`
                     : `Error (${ev.code}): ${ev.message}`,
                 };
               case "done":
-                return { ...m, statusText: undefined };
+                return { ...m, statusText: undefined, tools: markAllToolsStopped(m.tools) };
             }
           }),
         );
       }
     } finally {
       abortRef.current = null;
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === assistantId ? { ...m, statusText: undefined, tools: markAllToolsStopped(m.tools) } : m,
+        ),
+      );
       setIsStreaming(false);
     }
   }
@@ -430,105 +479,121 @@ export default function TradingGptPage(): ReactNode {
             </div>
           </div>
         ) : (
-          messages.map((msg) => (
-            <div
-              key={msg.id}
-              className={`flex gap-3 ${msg.role === "user" ? "justify-end" : "justify-start"}`}
-            >
-              {msg.role === "assistant" ? (
-                <div className="mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-sky-400/30 bg-sky-500/15 text-sky-300">
-                  <Bot className="h-4 w-4" />
-                </div>
-              ) : null}
+          messages.map((msg) => {
+            const { primaryWidgets, rawBrokerWidgets } = partitionMessageWidgets(msg.widgets);
+            const toolSummary = summarizeToolActivity(msg.tools);
+            const hasActivity = toolSummary.total > 0 || rawBrokerWidgets.length > 0;
+            const activityLabel = formatActivitySummaryText(toolSummary, rawBrokerWidgets.length);
 
+            return (
               <div
-                className={`max-w-4xl space-y-3 ${
-                  msg.role === "user"
-                    ? "rounded-2xl border border-sky-400/30 bg-sky-500/20 px-4 py-2.5 text-sm text-white shadow"
-                    : "min-w-0 flex-1"
-                }`}
+                key={msg.id}
+                className={`flex gap-3 ${msg.role === "user" ? "justify-end" : "justify-start"}`}
               >
-                {msg.tools.length > 0 ? (
-                  <div className="flex flex-wrap gap-1.5">
-                    {msg.tools.map((t, idx) => (
-                      <span
-                        key={`${t.name}-${idx}`}
-                        className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
-                          t.done
-                            ? t.ok
-                              ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
-                              : "border-rose-500/30 bg-rose-500/10 text-rose-300"
-                            : "animate-pulse border-sky-500/30 bg-sky-500/10 text-sky-200"
-                        }`}
-                      >
-                        {t.source === "scalable_mcp" ? "MCP: " : ""}
-                        {t.name}
-                      </span>
-                    ))}
+                {msg.role === "assistant" ? (
+                  <div className="mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-sky-400/30 bg-sky-500/15 text-sky-300">
+                    <Bot className="h-4 w-4" />
                   </div>
                 ) : null}
 
-                {msg.stages.length > 0 ? (
-                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-purple-200">
-                    {msg.stages.map((st, idx) => (
-                      <span
-                        key={`${st}-${idx}`}
-                        className="rounded-md border border-purple-400/30 bg-purple-500/15 px-2 py-0.5"
-                      >
-                        {idx + 1}. {st}
-                      </span>
-                    ))}
-                  </div>
-                ) : null}
+                <div
+                  className={`max-w-4xl space-y-3 ${
+                    msg.role === "user"
+                      ? "rounded-2xl border border-sky-400/30 bg-sky-500/20 px-4 py-2.5 text-sm text-white shadow"
+                      : "min-w-0 flex-1"
+                  }`}
+                >
+                  {toolSummary.activeTools.length > 0 ? (
+                    <ToolPillList tools={toolSummary.activeTools} keyPrefix={`${msg.id}-active`} />
+                  ) : null}
 
-                {msg.widgets.map((w, idx) => (
-                  <WidgetRenderer key={`${msg.id}-w-${idx}`} widget={w} />
-                ))}
+                  {hasActivity ? (
+                    <details className="group/drawer rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2">
+                      <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-[11px] font-medium text-slate-400 transition hover:text-slate-200">
+                        <span className="inline-flex flex-wrap items-center gap-1.5">
+                          <Terminal className="h-3.5 w-3.5 text-teal-400" />
+                          <span>Activity: {activityLabel}</span>
+                          {toolSummary.failedCount > 0 ? (
+                            <span className="rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] text-rose-300">
+                              {toolSummary.failedCount} failed
+                            </span>
+                          ) : null}
+                        </span>
+                        <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-70 transition-transform group-open/drawer:rotate-180" />
+                      </summary>
+                      <div className="mt-2.5 space-y-2.5 border-t border-white/10 pt-2.5">
+                        {msg.tools.length > 0 ? (
+                          <ToolPillList tools={msg.tools} keyPrefix={`${msg.id}-all`} />
+                        ) : null}
+                        {rawBrokerWidgets.map((w, idx) => (
+                          <WidgetRenderer key={`${msg.id}-raw-${idx}`} widget={w} />
+                        ))}
+                      </div>
+                    </details>
+                  ) : null}
 
-                {msg.statusText ? (
-                  <div className="inline-flex items-center gap-2 rounded-xl border border-white/10 bg-slate-900/60 px-3 py-1.5 text-xs text-slate-300">
-                    <span className="h-1.5 w-1.5 animate-ping rounded-full bg-sky-400" />
-                    <span>{msg.statusText}</span>
-                  </div>
-                ) : null}
-
-                {msg.content ? (
-                  msg.role === "assistant" ? (
-                    <div className="group relative rounded-2xl border border-white/10 bg-slate-900/75 p-5 shadow-lg backdrop-blur-md">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void handleCopyMessage(msg.id, msg.content);
-                        }}
-                        className="absolute right-3 top-3 inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-[11px] text-slate-400 opacity-0 transition hover:bg-white/10 hover:text-white group-hover:opacity-100"
-                      >
-                        {copiedId === msg.id ? (
-                          <>
-                            <Check className="h-3 w-3 text-emerald-300" />
-                            Copied
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="h-3 w-3" />
-                            Copy
-                          </>
-                        )}
-                      </button>
-                      <MarkdownContent content={msg.content} />
+                  {msg.stages.length > 0 ? (
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-purple-200">
+                      {msg.stages.map((st, idx) => (
+                        <span
+                          key={`${st}-${idx}`}
+                          className="rounded-md border border-purple-400/30 bg-purple-500/15 px-2 py-0.5"
+                        >
+                          {idx + 1}. {st}
+                        </span>
+                      ))}
                     </div>
-                  ) : (
-                    <div className="whitespace-pre-wrap">{msg.content}</div>
-                  )
+                  ) : null}
+
+                  {primaryWidgets.map((w, idx) => (
+                    <WidgetRenderer key={`${msg.id}-w-${idx}`} widget={w} />
+                  ))}
+
+                  {msg.statusText ? (
+                    <div className="inline-flex items-center gap-2 rounded-xl border border-white/10 bg-slate-900/60 px-3 py-1.5 text-xs text-slate-300">
+                      <span className="h-1.5 w-1.5 animate-ping rounded-full bg-sky-400" />
+                      <span>{msg.statusText}</span>
+                    </div>
+                  ) : null}
+
+                  {msg.content ? (
+                    msg.role === "assistant" ? (
+                      <div className="group relative rounded-2xl border border-white/10 bg-slate-900/75 p-5 shadow-lg backdrop-blur-md">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void handleCopyMessage(msg.id, msg.content);
+                          }}
+                          className="absolute right-3 top-3 inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-[11px] text-slate-400 opacity-0 transition hover:bg-white/10 hover:text-white group-hover:opacity-100"
+                        >
+                          {copiedId === msg.id ? (
+                            <>
+                              <Check className="h-3 w-3 text-emerald-300" />
+                              Copied
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3 w-3" />
+                              Copy
+                            </>
+                          )}
+                        </button>
+                        <MarkdownContent content={msg.content} />
+                      </div>
+                    ) : (
+                      <div className="whitespace-pre-wrap">{msg.content}</div>
+                    )
+                  ) : null}
+                </div>
+
+                {msg.role === "user" ? (
+                  <div className="mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-white/15 bg-white/10 text-slate-200">
+                    <User className="h-4 w-4" />
+                  </div>
                 ) : null}
               </div>
-
-              {msg.role === "user" ? (
-                <div className="mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-white/15 bg-white/10 text-slate-200">
-                  <User className="h-4 w-4" />
-                </div>
-              ) : null}
-            </div>
-          ))
+            );
+          })
         )}
         <div ref={endRef} />
       </main>

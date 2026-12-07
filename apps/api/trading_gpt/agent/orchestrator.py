@@ -299,39 +299,212 @@ def _build_system_instruction(broker_connected: bool, deep_debate: bool) -> str:
     )
 
 
+def unwrap_mcp_payload(raw: Any) -> Any:
+    """Unwrap nested Scalable MCP `data`/`result` envelopes cleanly."""
+    cur = raw
+    for _ in range(3):
+        if not isinstance(cur, dict):
+            break
+        if "data" in cur and isinstance(cur["data"], (dict, list)):
+            cur = cur["data"]
+            continue
+        if "result" in cur and isinstance(cur["result"], (dict, list)):
+            cur = cur["result"]
+            continue
+        break
+    return cur
+
+
+def _to_float(val: Any) -> float | None:
+    """Parse scalar numbers or `{amount|value}` Money objects to float."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str):
+        cleaned = val.strip().replace(",", "")
+        if not cleaned:
+            return None
+        try:
+            return float(cleaned)
+        except ValueError:
+            return None
+    if isinstance(val, dict):
+        for inner in ("amount", "value", "mid", "price"):
+            if inner in val:
+                parsed = _to_float(val[inner])
+                if parsed is not None:
+                    return parsed
+    return None
+
+
+def _pick_float(obj: Any, *keys: str) -> float | None:
+    """Return the first parseable numeric value matching any candidate key."""
+    if not isinstance(obj, dict):
+        return None
+    for key in keys:
+        if key in obj:
+            parsed = _to_float(obj[key])
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def pick_str(obj: Any, *keys: str) -> str:
+    """Return the first non-empty string matching any candidate key."""
+    if not isinstance(obj, dict):
+        return ""
+    for key in keys:
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def extract_list_items(raw: Any, *candidate_keys: str) -> list[Any]:
+    """Unwrap Scalable MCP payload and return the first list matching any candidate key."""
+    cur = unwrap_mcp_payload(raw)
+    if isinstance(cur, list):
+        return list(cur)
+    if isinstance(cur, dict):
+        for key in candidate_keys:
+            candidate = cur.get(key)
+            if isinstance(candidate, list):
+                return list(candidate)
+    return []
+
+
+def _extract_holdings_list(raw: Any) -> list[dict[str, Any]]:
+    """Extract a list of holding dicts from Scalable MCP payloads across known schemas."""
+    items = extract_list_items(raw, "items", "holdings", "positions", "securities", "assets", "entries")
+    return [item for item in items if isinstance(item, dict)]
+
+
 def build_portfolio_summary(
     overview_raw: dict[str, Any],
     cash_raw: dict[str, Any],
     holdings_raw: dict[str, Any],
 ) -> dict[str, Any]:
     """Normalize Scalable portfolio overview, cash, and holdings with +5% take-profit targets."""
-    overview = overview_raw.get("data", {}).get("result", overview_raw)
-    cash = cash_raw.get("data", {}).get("result", cash_raw)
-    holdings_obj = holdings_raw.get("data", {}).get("result", holdings_raw)
-    items = holdings_obj.get("items", []) if isinstance(holdings_obj, dict) else []
+    overview = unwrap_mcp_payload(overview_raw)
+    cash = unwrap_mcp_payload(cash_raw)
+    items = _extract_holdings_list(holdings_raw)
 
-    valuation = overview.get("valuation", {}) if isinstance(overview, dict) else {}
-    total_val = float(valuation.get("total") or 0.0)
-    securities_val = float(valuation.get("securities") or 0.0)
-    crypto_val = float(valuation.get("crypto") or 0.0)
-    cash_balance = float(cash.get("cash_balance") or 0.0) if isinstance(cash, dict) else 0.0
-    buying_power = float(cash.get("buying_power") or cash_balance) if isinstance(cash, dict) else cash_balance
+    overview_dict = overview if isinstance(overview, dict) else {}
+    cash_dict = cash if isinstance(cash, dict) else {}
+    valuation_raw = overview_dict.get("valuation")
+    valuation = valuation_raw if isinstance(valuation_raw, dict) else overview_dict
+
+    total_val = (
+        _pick_float(valuation, "total", "totalValuation", "total_valuation", "totalValue", "total_value")
+        or _pick_float(overview_dict, "totalValuation", "total_valuation", "totalValue", "total")
+        or 0.0
+    )
+    securities_val = (
+        _pick_float(valuation, "securities", "securitiesValuation", "securities_valuation", "securitiesValue")
+        or _pick_float(overview_dict, "securitiesValuation", "securities_valuation")
+        or 0.0
+    )
+    crypto_val = (
+        _pick_float(valuation, "crypto", "cryptoValuation", "crypto_valuation", "cryptoValue")
+        or _pick_float(overview_dict, "cryptoValuation", "crypto_valuation")
+        or 0.0
+    )
+    cash_balance = (
+        _pick_float(
+            cash_dict,
+            "cash_balance",
+            "cashBalance",
+            "cash",
+            "availableCash",
+            "available_cash",
+            "totalCash",
+            "balance",
+        )
+        or 0.0
+    )
+    buying_power_opt = _pick_float(
+        cash_dict,
+        "buying_power",
+        "buyingPower",
+        "availableToInvest",
+        "available_to_invest",
+    )
+    buying_power = buying_power_opt if buying_power_opt is not None else cash_balance
+    currency = pick_str(overview_dict, "currency") or pick_str(cash_dict, "currency") or "EUR"
 
     holdings: list[dict[str, Any]] = []
     for h in items:
-        if not isinstance(h, dict):
-            continue
-        fifo = float(h.get("fifo_price") or 0.0)
-        quote = float(h.get("quote_mid_price") or 0.0)
-        qty = float(h.get("quantity") or 0.0)
-        val = float(h.get("valuation") or 0.0)
-        unrealized_pnl = round(val - (fifo * qty), 2)
-        return_pct = round(((quote - fifo) / fifo) * 100, 2) if fifo > 0 else 0.0
+        security = h.get("security") if isinstance(h.get("security"), dict) else h.get("instrument")
+        sec_dict = security if isinstance(security, dict) else {}
+
+        name = (
+            pick_str(h, "name", "securityName", "security_name", "title", "symbol")
+            or pick_str(sec_dict, "name", "shortName", "symbol")
+            or "Unknown"
+        )
+        isin = pick_str(h, "isin") or pick_str(sec_dict, "isin")
+        qty = _pick_float(h, "quantity", "shares", "units", "filledQuantity", "filled_quantity") or 0.0
+        fifo = (
+            _pick_float(
+                h,
+                "fifo_price",
+                "fifoPrice",
+                "averageBuyPrice",
+                "average_buy_price",
+                "avgBuyPrice",
+                "buyInPrice",
+                "buy_in_price",
+                "costBasisPerShare",
+            )
+            or 0.0
+        )
+        quote = (
+            _pick_float(
+                h,
+                "quote_mid_price",
+                "quoteMidPrice",
+                "midPrice",
+                "mid_price",
+                "currentPrice",
+                "current_price",
+                "lastPrice",
+                "price",
+                "quote",
+            )
+            or 0.0
+        )
+        val_opt = _pick_float(
+            h,
+            "valuation",
+            "marketValue",
+            "market_value",
+            "totalValue",
+            "total_value",
+            "value",
+        )
+        has_market_val = val_opt is not None or (quote > 0 and qty > 0)
+        val = val_opt if val_opt is not None else (round(quote * qty, 2) if quote > 0 and qty > 0 else 0.0)
+        if quote == 0.0 and qty > 0 and val > 0:
+            quote = round(val / qty, 4)
+
+        if has_market_val and fifo > 0 and qty > 0:
+            unrealized_pnl = round(val - (fifo * qty), 2)
+        else:
+            unrealized_pnl = round(_pick_float(h, "unrealizedPnl", "unrealized_pnl", "pnl", "profitLoss") or 0.0, 2)
+
+        if fifo > 0 and quote > 0:
+            return_pct = round(((quote - fifo) / fifo) * 100, 2)
+        elif has_market_val and fifo > 0 and qty > 0:
+            return_pct = round(((val - (fifo * qty)) / (fifo * qty)) * 100, 2)
+        else:
+            return_pct = round(_pick_float(h, "returnPct", "return_pct", "pnlPercentage") or 0.0, 2)
+
         target_5pct = round(fifo * 1.05, 2)
         holdings.append(
             {
-                "name": str(h.get("name") or "Unknown"),
-                "isin": str(h.get("isin") or ""),
+                "name": name,
+                "isin": isin,
                 "quantity": qty,
                 "fifo_price": fifo,
                 "current_quote": quote,
@@ -339,18 +512,42 @@ def build_portfolio_summary(
                 "unrealized_pnl": unrealized_pnl,
                 "return_pct": return_pct,
                 "target_5pct_price": target_5pct,
-                "reached_5pct": return_pct >= 5.0,
+                "reached_5pct": fifo > 0 and return_pct >= 5.0,
             }
         )
 
     return {
-        "currency": "EUR",
+        "currency": currency,
         "total_valuation": total_val,
         "securities_valuation": securities_val,
         "crypto_valuation": crypto_val,
         "cash_balance": cash_balance,
         "buying_power": buying_power,
         "holdings": holdings,
+    }
+
+
+def merge_portfolio_summaries(summaries: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate valuations, cash, and non-empty holdings across accessible portfolios."""
+    if not summaries:
+        return build_portfolio_summary({}, {}, {})
+    if len(summaries) == 1:
+        return summaries[0]
+
+    currency = "EUR"
+    for s in summaries:
+        if s.get("holdings") or float(s.get("total_valuation") or 0.0) > 0:
+            currency = str(s.get("currency") or "EUR")
+            break
+
+    return {
+        "currency": currency,
+        "total_valuation": round(sum(float(s.get("total_valuation") or 0.0) for s in summaries), 2),
+        "securities_valuation": round(sum(float(s.get("securities_valuation") or 0.0) for s in summaries), 2),
+        "crypto_valuation": round(sum(float(s.get("crypto_valuation") or 0.0) for s in summaries), 2),
+        "cash_balance": round(sum(float(s.get("cash_balance") or 0.0) for s in summaries), 2),
+        "buying_power": round(sum(float(s.get("buying_power") or 0.0) for s in summaries), 2),
+        "holdings": [h for s in summaries for h in s.get("holdings", [])],
     }
 
 
@@ -417,6 +614,7 @@ class ChatOrchestrator:
         )
 
         final_text = ""
+        turn_portfolio_ctx: dict[str, dict[str, Any]] = {"overview": {}, "cash": {}}
         try:
             for _round in range(self._max_tool_rounds):
                 yield {"type": "status", "message": "Reasoning with Gemini..."}
@@ -435,8 +633,12 @@ class ChatOrchestrator:
                     )
                 )
 
+                ordered_calls = sorted(
+                    llm_res.tool_calls,
+                    key=lambda c: 1 if "holdings" in c.name.lower() else 0,
+                )
                 results: list[ToolResultRecord] = []
-                for call in llm_res.tool_calls:
+                for call in ordered_calls:
                     source = "scalable_mcp" if call.name in mcp_name_map else "research"
                     yield {"type": "tool_start", "tool": call.name, "source": source}
 
@@ -458,6 +660,7 @@ class ChatOrchestrator:
                             call=call,
                             mcp_name_map=mcp_name_map,
                             broker=broker,
+                            portfolio_ctx=turn_portfolio_ctx,
                         )
 
                     ok = "error" not in tool_out
@@ -534,6 +737,7 @@ class ChatOrchestrator:
         call: ToolCallRequest,
         mcp_name_map: dict[str, str],
         broker: BrokerPort,
+        portfolio_ctx: dict[str, dict[str, Any]] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         args = call.arguments
         try:
@@ -572,8 +776,16 @@ class ChatOrchestrator:
                 res = await broker.call_tool(real_name, args)
                 if isinstance(res, BrokerSuccess):
                     data = res.data if isinstance(res.data, dict) else {"result": res.data}
-                    if "holdings" in real_name.lower() and isinstance(data.get("items"), list):
-                        summary = build_portfolio_summary({}, {}, data)
+                    lower_name = real_name.lower()
+                    if portfolio_ctx is not None:
+                        if "overview" in lower_name:
+                            portfolio_ctx["overview"] = data
+                        elif "cash" in lower_name:
+                            portfolio_ctx["cash"] = data
+                    if "holdings" in lower_name and _extract_holdings_list(data):
+                        overview_data = portfolio_ctx.get("overview", {}) if portfolio_ctx else {}
+                        cash_data = portfolio_ctx.get("cash", {}) if portfolio_ctx else {}
+                        summary = build_portfolio_summary(overview_data, cash_data, data)
                         return data, {"kind": "portfolio_summary", "summary": summary}
                     return data, {"kind": "broker_data", "tool": real_name, "data": data}
                 if isinstance(res, BrokerError):

@@ -312,9 +312,9 @@ export function WidgetRenderer({ widget }: { widget: WidgetPayload }): ReactNode
                   </tr>
                 </thead>
                 <tbody>
-                  {s.holdings.map((h) => (
+                  {s.holdings.map((h, idx) => (
                     <tr
-                      key={`${h.isin}-${h.name}`}
+                      key={`${h.isin}-${h.name}-${idx}`}
                       className="border-b border-white/5 text-slate-200"
                     >
                       <td className="py-2 pr-3 font-semibold text-white">

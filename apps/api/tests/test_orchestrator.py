@@ -201,3 +201,135 @@ async def test_orchestrator_binds_allowed_scalable_mcp_tools_and_enforces_debate
     assert debate_runner.calls == ["AVGO"]
     tool_results = [e for e in events2 if e["type"] == "tool_result" and e["tool"] == "run_deep_debate"]
     assert tool_results[0]["ok"] is False
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_normalizes_real_scalable_mcp_holdings_shapes():
+    from trading_gpt.agent.orchestrator import build_portfolio_summary
+
+    summary = build_portfolio_summary(
+        {"totalValuation": 5000.0, "securitiesValuation": 4000.0, "cryptoValuation": 0.0},
+        {"cashBalance": 1000.0, "buyingPower": 1000.0},
+        {
+            "holdings": [
+                {
+                    "securityName": "Nvidia",
+                    "isin": "US67066G1040",
+                    "shares": 4,
+                    "averageBuyPrice": 100.0,
+                    "currentPrice": 110.0,
+                    "marketValue": 440.0,
+                }
+            ]
+        },
+    )
+    assert summary["total_valuation"] == 5000.0
+    assert summary["cash_balance"] == 1000.0
+    assert len(summary["holdings"]) == 1
+    h = summary["holdings"][0]
+    assert h["name"] == "Nvidia"
+    assert h["fifo_price"] == 100.0
+    assert h["current_quote"] == 110.0
+    assert h["target_5pct_price"] == 105.0
+    assert h["reached_5pct"] is True
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_handles_list_data_envelope_missing_quote_and_turn_context():
+    from trading_gpt.agent.orchestrator import build_portfolio_summary, merge_portfolio_summaries
+
+    list_wrapped = build_portfolio_summary(
+        {},
+        {},
+        {
+            "data": [
+                {
+                    "instrument": {"name": "ASML", "isin": "NL0010273215"},
+                    "quantity": "2",
+                    "fifoPrice": {"amount": "700.00"},
+                    "unrealizedPnl": 50.0,
+                    "returnPct": 3.57,
+                }
+            ]
+        },
+    )
+    assert len(list_wrapped["holdings"]) == 1
+    asml = list_wrapped["holdings"][0]
+    assert asml["name"] == "ASML"
+    assert asml["fifo_price"] == 700.0
+    assert asml["unrealized_pnl"] == 50.0
+    assert asml["return_pct"] == 3.57
+
+    merged = merge_portfolio_summaries(
+        [
+            {"currency": "EUR", "total_valuation": 100.0, "securities_valuation": 0.0, "crypto_valuation": 0.0, "cash_balance": 100.0, "buying_power": 100.0, "holdings": []},
+            {"currency": "EUR", "total_valuation": 1500.0, "securities_valuation": 1500.0, "crypto_valuation": 0.0, "cash_balance": 0.0, "buying_power": 0.0, "holdings": list_wrapped["holdings"]},
+        ]
+    )
+    assert merged["total_valuation"] == 1600.0
+    assert merged["cash_balance"] == 100.0
+    assert len(merged["holdings"]) == 1
+
+    # stream_turn combines get_portfolio_overview + get_portfolio_cash_breakdown + get_portfolio_holdings into portfolio_summary
+    class _MultiToolBackend:
+        async def list_tools(self) -> list[McpToolSpec]:
+            return [
+                McpToolSpec(name="get_portfolio_overview", description="Overview", input_schema={}),
+                McpToolSpec(name="get_portfolio_cash_breakdown", description="Cash", input_schema={}),
+                McpToolSpec(name="get_portfolio_holdings", description="Holdings", input_schema={}),
+            ]
+
+        async def call_tool(self, name: str, arguments: dict) -> object:
+            responses = {
+                "get_portfolio_overview": {"totalValuation": 4200.0, "securitiesValuation": 3200.0},
+                "get_portfolio_cash_breakdown": {"cashBalance": 1000.0, "buyingPower": 1000.0},
+                "get_portfolio_holdings": {
+                    "holdings": [
+                        {
+                            "securityName": "Broadcom",
+                            "isin": "US11135F1012",
+                            "shares": 2,
+                            "averageBuyPrice": 1500.0,
+                            "currentPrice": 1600.0,
+                        }
+                    ]
+                },
+            }
+            return responses[name]
+
+    broker = ScalableMcpAdapter(
+        mcp_url="https://mcp.scalable.capital/mcp",
+        access_token="tok",
+        backend=_MultiToolBackend(),
+    )
+    llm = FakeLlmBackend(
+        turns=[
+            LlmResponse(
+                tool_calls=[
+                    ToolCallRequest(name="sc_get_portfolio_holdings", arguments={}),
+                    ToolCallRequest(name="sc_get_portfolio_overview", arguments={}),
+                    ToolCallRequest(name="sc_get_portfolio_cash_breakdown", arguments={}),
+                ]
+            ),
+            LlmResponse(tool_calls=[], text="Done."),
+        ]
+    )
+    orch = ChatOrchestrator(llm=llm, toolkit=ResearchToolkit(data_provider=FakeMarketProvider()))
+    events = [
+        ev
+        async for ev in orch.stream_turn(
+            messages=[ChatMessage(role="user", content="My holdings?")],
+            broker=broker,
+            deep_debate=False,
+        )
+    ]
+    portfolio_widgets = [
+        e["widget"]["summary"]
+        for e in events
+        if e["type"] == "widget" and e["widget"]["kind"] == "portfolio_summary"
+    ]
+    assert len(portfolio_widgets) == 1
+    assert portfolio_widgets[0]["total_valuation"] == 4200.0
+    assert portfolio_widgets[0]["cash_balance"] == 1000.0
+    assert portfolio_widgets[0]["holdings"][0]["valuation"] == 3200.0
+

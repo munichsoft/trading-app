@@ -25,6 +25,70 @@ You are an expert investment analyst, pair programmer, and German tax assistant.
 
 ## Safety & Security Rules (STRICT ENFORCEMENT)
 - **NO TRADE EXECUTION**: Under no circumstances should the agent execute buy or sell orders, create live trades, or perform financial transactions.
-- **Read-Only / Monitoring Only**: All operations must be read-only (`--local-read-only`). The agent's role is strictly limited to data analysis, price calculation, visual reporting, and price alert management.
-- Never request, store, or log sensitive authentication credentials or private account numbers.
+- **Read-Only + Price Alerts / Watchlist Only**: Fail-closed MCP filtering (`trading_gpt/broker/port.py`) blocks trades, orders, transfers, withdrawals, bank/IBAN/credential lookups, and savings-plan mutations while allowing read-only broker queries and price-alert / watchlist management.
+- Never request, store, expose, or commit `.env`, `.sessions.db`, OAuth tokens, API keys, or private account numbers.
 - Present financial numbers clearly in structured Markdown tables with exact currency units.
+
+---
+
+## Trading GPT Web App — Local Setup & Runbook for Agents
+
+### Repository Layout
+- **Backend (`apps/api`)**: FastAPI + SSE streaming + Gemini (`google-genai`, default model `gemini-3.5-flash-lite`) + per-user Scalable Capital OAuth 2.0 PKCE MCP client (`https://mcp.scalable.capital/mcp`) + `ResearchToolkit` (`yfinance`, SEC EDGAR, 12-agent `TradingAgentsGraph` subprocess).
+- **Frontend (`apps/web`)**: Next.js App Router + strict TypeScript (`noUncheckedIndexedAccess: true`) + Tailwind CSS + `vitest`. Next.js rewrites `/api/*` to `http://127.0.0.1:8000/api/*`.
+
+### First-Time Dependency Setup
+- **Backend**:
+  - Clear corporate CodeArtifact overrides if `uv` fails with 401/timeout:
+    ```bash
+    env -u UV_EXTRA_INDEX_URL -u UV_INDEX_AGENTIX_PYPI_USERNAME -u UV_INDEX_AGENTIX_PYPI_PASSWORD uv sync
+    ```
+  - Run inside `apps/api/` (creates `apps/api/.venv`).
+- **Frontend**:
+  - Pass `--registry=https://registry.npmjs.org` if the global npmrc points to an unreachable private Nexus registry:
+    ```bash
+    npm --prefix apps/web install --registry=https://registry.npmjs.org
+    ```
+
+### Environment Variables (`Trading/.env`)
+- Copy `.env.example` to `.env` if absent (`.env` is gitignored — never commit it).
+- Required keys for the web app:
+  - `GEMINI_API_KEY=<host key>`
+  - `GEMINI_MODEL=gemini-3.5-flash-lite`
+  - `SESSION_SECRET=<random 32+ char secret>` (auto-ephemeral if omitted, set in `.env` so sessions survive `--reload`)
+  - `PUBLIC_APP_URL=http://localhost:3000`
+  - `API_BASE_URL=http://localhost:8000`
+
+### Running Locally (Two Long-Running Dev Daemons)
+Always check running tasks first so you do not spawn duplicate listeners on ports `8000` / `3000`:
+1. **Backend (`port 8000`, working dir `Trading/apps/api`)**:
+   ```bash
+   .venv/bin/uvicorn trading_gpt.main:app --reload --host 127.0.0.1 --port 8000
+   ```
+2. **Frontend (`port 3000`, working dir `Trading/apps/web`)**:
+   ```bash
+   npm run dev
+   ```
+3. **Health Check**:
+   - `curl -s http://127.0.0.1:8000/api/health` -> `{"ok":true,"gemini_configured":true,...}`
+   - `curl -s -o /dev/null -w "%{http_code}\n" http://localhost:3000/` -> `200`
+
+> [!WARNING]
+> **Do NOT run `npm run build` while `npm run dev` is running**: `next build` overwrites `.next/` and corrupts the running dev server's chunks (causing HTTP `500` on SSR). Stop the `next dev` daemon first if testing a production build, or verify live edits via `npm run typecheck && npm test` while `next dev` hot-reloads.
+
+### Mandatory Verification Commands (Before Any Commit)
+- **Backend**:
+  ```bash
+  apps/api/.venv/bin/pytest apps/api/tests -v
+  apps/api/.venv/bin/ruff check apps/api/trading_gpt apps/api/tests
+  ```
+- **Frontend**:
+  ```bash
+  npm --prefix apps/web run typecheck
+  npm --prefix apps/web test
+  ```
+
+### Branching & Commit Workflow
+- Develop on feature branches off `develop` (never commit/push directly to `master`).
+- Follow TDD red-green-refactor, strict TypeScript (explicit return types, `noUncheckedIndexedAccess`, zero `as any`), and run a two-axis code review (Standards + Spec) before committing and pushing with conventional commits.
+

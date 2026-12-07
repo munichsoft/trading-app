@@ -28,6 +28,15 @@ _HARD_BLOCKED_TOKENS = frozenset(
         "convert",
         "elect",
         "corporate",
+        "withdrawal",
+        "withdrawals",
+        "iban",
+        "bank",
+        "credentials",
+        "secret",
+        "secrets",
+        "token",
+        "tokens",
     }
 )
 
@@ -94,6 +103,10 @@ _ALLOWED_READ_NOUNS = frozenset(
         "alerts",
         "watchlist",
         "watchlists",
+        "securities",
+        "security",
+        "instrument",
+        "instruments",
     }
 )
 
