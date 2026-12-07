@@ -1,0 +1,13 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+}
+
+body {
+  background: radial-gradient(circle at 80% 10%, #1e1b4b 0%, #0b0f19 65%);
+  color: #f3f4f6;
+  min-height: 100vh;
+}

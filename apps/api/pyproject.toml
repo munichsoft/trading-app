@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trading-gpt-api"
+version = "0.1.0"
+description = "Multi-user Trading GPT FastAPI backend powered by Scalable Capital MCP OAuth and Gemini"
+requires-python = ">=3.11"
+dependencies = [
+    "cryptography>=44.0.0",
+    "fastapi>=0.115.0",
+    "google-genai>=1.0.0",
+    "httpx>=0.28.1",
+    "itsdangerous>=2.2.0",
+    "mcp>=1.6.0",
+    "pydantic>=2.10.0",
+    "pydantic-settings>=2.7.0",
+    "python-dotenv>=1.0.0",
+    "tradingagents",
+    "uvicorn[standard]>=0.34.0",
+    "yfinance>=1.4.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.25.0",
+    "ruff>=0.9.0",
+]
+
+[tool.uv.sources]
+tradingagents = { path = "../../vendor/tradingagents", editable = true }
+
+[tool.setuptools.packages.find]
+include = ["trading_gpt*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP"]
+ignore = ["E501"]

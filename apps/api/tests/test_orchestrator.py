@@ -1,0 +1,203 @@
+import pytest
+
+from trading_gpt.agent.orchestrator import (
+    ChatMessage,
+    ChatOrchestrator,
+    CooldownRateLimiter,
+    LlmResponse,
+    ToolCallRequest,
+)
+from trading_gpt.broker.mcp_adapter import NullBrokerPort, ScalableMcpAdapter
+from trading_gpt.broker.port import McpToolSpec
+from trading_gpt.tools.research import ResearchToolkit
+
+
+class FakeMarketProvider:
+    def fetch_ticker_snapshot(self, ticker: str) -> dict:
+        return {
+            "ticker": ticker.upper(),
+            "name": "Broadcom Inc.",
+            "currency": "USD",
+            "price": 350.0,
+            "pe_forward": 18.1,
+            "pe_trailing": 32.0,
+            "peg": 0.42,
+            "target_mean": 525.0,
+            "target_high": 560.0,
+            "target_low": 410.0,
+            "recommendation": "strong_buy",
+            "next_earnings_date": "2026-06-04",
+            "closes": [300.0 + i for i in range(60)],
+        }
+
+    def fetch_eur_usd_rate(self) -> float:
+        return 1.10
+
+    def fetch_sec_submissions(self, ticker: str) -> dict:
+        return {"ticker": ticker.upper(), "cik": "0001730168", "entity_name": "Broadcom", "recent_filings": []}
+
+
+class FakeDebateRunner:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def run_debate(self, ticker: str, max_rounds: int, gemini_api_key: str, on_progress=None) -> dict:
+        self.calls.append(ticker)
+        if on_progress is not None:
+            on_progress("Market Analyst")
+            on_progress("Portfolio Manager")
+        return {
+            "ticker": ticker,
+            "signal": "Overweight",
+            "trade_date": "2026-12-07",
+            "market_report": "Bullish momentum",
+            "sentiment_report": "Positive",
+            "news_report": "AI demand strong",
+            "fundamentals_report": "Margins expanding",
+            "investment_plan": "Accumulate on dips",
+            "final_trade_decision": "**Rating**: Overweight",
+        }
+
+
+class FakeMcpBackend:
+    def __init__(self) -> None:
+        self.called: list[tuple[str, dict]] = []
+
+    async def list_tools(self) -> list[McpToolSpec]:
+        return [
+            McpToolSpec(name="broker_holdings", description="Holdings", input_schema={"type": "object"}),
+            McpToolSpec(name="broker_trade_buy", description="Buy", input_schema={"type": "object"}),
+        ]
+
+    async def call_tool(self, name: str, arguments: dict) -> object:
+        self.called.append((name, arguments))
+        return {"items": [{"name": "Broadcom", "isin": "US11135F1012", "quantity": 5}]}
+
+
+class FakeLlmBackend:
+    def __init__(self, turns: list[LlmResponse]) -> None:
+        self._turns = list(turns)
+        self.seen_tool_names: list[list[str]] = []
+
+    async def generate(self, messages, tool_specs, system_instruction) -> LlmResponse:
+        self.seen_tool_names.append([t["name"] for t in tool_specs])
+        return self._turns.pop(0)
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_runs_research_tool_without_broker_and_gates_deep_debate():
+    toolkit = ResearchToolkit(
+        data_provider=FakeMarketProvider(),
+        debate_runner=FakeDebateRunner(),
+        gemini_api_key="test-key",
+    )
+    llm = FakeLlmBackend(
+        turns=[
+            LlmResponse(
+                tool_calls=[ToolCallRequest(name="get_quick_metrics", arguments={"ticker": "AVGO"})],
+                text="",
+            ),
+            LlmResponse(tool_calls=[], text="Broadcom trades at $350.00 with Forward P/E 18.1x."),
+        ]
+    )
+
+    orch = ChatOrchestrator(llm=llm, toolkit=toolkit)
+    events = [
+        ev
+        async for ev in orch.stream_turn(
+            messages=[ChatMessage(role="user", content="Check AVGO metrics")],
+            broker=NullBrokerPort(),
+            deep_debate=False,
+            session_key="anon-1",
+        )
+    ]
+
+    # Deep debate must NOT be exposed when deep_debate=False
+    assert "run_deep_debate" not in llm.seen_tool_names[0]
+    assert not any(n.startswith("sc_") for n in llm.seen_tool_names[0])
+
+    types_seen = [e["type"] for e in events]
+    assert "tool_start" in types_seen
+    assert "widget" in types_seen
+    assert "token" in types_seen
+    assert types_seen[-1] == "done"
+
+    widgets = [e["widget"] for e in events if e["type"] == "widget"]
+    assert widgets[0]["kind"] == "stock_metrics"
+    assert widgets[0]["metrics"]["ticker"] == "AVGO"
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_binds_allowed_scalable_mcp_tools_and_enforces_debate_cooldown():
+    debate_runner = FakeDebateRunner()
+    toolkit = ResearchToolkit(
+        data_provider=FakeMarketProvider(),
+        debate_runner=debate_runner,
+        gemini_api_key="test-key",
+    )
+    mcp_backend = FakeMcpBackend()
+    broker = ScalableMcpAdapter(mcp_url="https://mcp.scalable.capital/mcp", access_token="tok", backend=mcp_backend)
+    limiter = CooldownRateLimiter(chat_per_minute=20, deep_debate_cooldown_seconds=60)
+
+    llm = FakeLlmBackend(
+        turns=[
+            LlmResponse(
+                tool_calls=[
+                    ToolCallRequest(name="sc_broker_holdings", arguments={}),
+                    ToolCallRequest(name="run_deep_debate", arguments={"ticker": "AVGO"}),
+                ],
+                text="",
+            ),
+            LlmResponse(tool_calls=[], text="You hold 5 Broadcom shares; TradingAgents verdict: Overweight."),
+        ]
+    )
+
+    orch = ChatOrchestrator(llm=llm, toolkit=toolkit, rate_limiter=limiter)
+    events = [
+        ev
+        async for ev in orch.stream_turn(
+            messages=[ChatMessage(role="user", content="Audit my AVGO holding")],
+            broker=broker,
+            deep_debate=True,
+            session_key="user-alice",
+            client_ip="203.0.113.10",
+        )
+    ]
+
+    # Allowed MCP tool bound, blocked trade tool excluded
+    assert "sc_broker_holdings" in llm.seen_tool_names[0]
+    assert "sc_broker_trade_buy" not in llm.seen_tool_names[0]
+    assert "run_deep_debate" in llm.seen_tool_names[0]
+    assert mcp_backend.called == [("broker_holdings", {})]
+    assert debate_runner.calls == ["AVGO"]
+
+    # Live debate progress stages streamed before widget
+    stages = [e.get("stage") for e in events if e["type"] == "status" and e.get("stage")]
+    assert "Market Analyst" in stages
+    assert "Portfolio Manager" in stages
+
+    widget_kinds = [e["widget"]["kind"] for e in events if e["type"] == "widget"]
+    assert "portfolio_summary" in widget_kinds
+    assert "deep_debate" in widget_kinds
+
+    # Second immediate deep_debate from same IP (even with a different session_key) returns cooldown error cleanly
+    llm2 = FakeLlmBackend(
+        turns=[
+            LlmResponse(tool_calls=[ToolCallRequest(name="run_deep_debate", arguments={"ticker": "NVDA"})]),
+            LlmResponse(tool_calls=[], text="Cooldown blocked it."),
+        ]
+    )
+    orch2 = ChatOrchestrator(llm=llm2, toolkit=toolkit, rate_limiter=limiter)
+    events2 = [
+        ev
+        async for ev in orch2.stream_turn(
+            messages=[ChatMessage(role="user", content="Run debate on NVDA")],
+            broker=broker,
+            deep_debate=True,
+            session_key="user-alice-new-cookie",
+            client_ip="203.0.113.10",
+        )
+    ]
+    assert debate_runner.calls == ["AVGO"]
+    tool_results = [e for e in events2 if e["type"] == "tool_result" and e["tool"] == "run_deep_debate"]
+    assert tool_results[0]["ok"] is False

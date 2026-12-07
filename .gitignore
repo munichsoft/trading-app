@@ -15,3 +15,14 @@ __pycache__/
 # Personal / Generated Local Data
 portfolio_dashboard.html
 scratch/
+
+# Web App Artifacts & Dependencies
+apps/api/.venv/
+apps/web/node_modules/
+apps/web/.next/
+apps/web/out/
+*.egg-info/
+*.db
+*.tsbuildinfo
+.pytest_cache/
+.ruff_cache/

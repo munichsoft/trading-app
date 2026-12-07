@@ -64,7 +64,23 @@ python3 .agents/skills/interactive-web-dashboard/scripts/generate_dashboard.py
 open portfolio_dashboard.html
 ```
 
-### 4. Script CLI Quick Reference
+### 4. Launch Multi-User "Trading GPT" Web App (`apps/api` + `apps/web`)
+Start the FastAPI backend (handles Gemini tool-calling, TradingAgents, and per-user Scalable MCP OAuth 2.0 + PKCE) and Next.js frontend:
+```bash
+# Terminal 1: FastAPI backend (port 8000)
+cd apps/api
+.venv/bin/uvicorn trading_gpt.main:app --reload --port 8000
+
+# Terminal 2: Next.js frontend (port 3000)
+cd apps/web
+npm run dev
+```
+Open `http://localhost:3000`:
+* Public market research (`yfinance` metrics, stock comparisons, SEC EDGAR filings, watchlist checks, and **Deep Debate** mode) works immediately using your server `.env` `GEMINI_API_KEY`.
+* Click **Connect Scalable Capital** in the top bar to authenticate your own Scalable Capital account via OAuth 2.0 + 2FA against `https://mcp.scalable.capital/mcp` (requires enabling **Profile → Security → Agentic Investing** in Scalable Capital).
+* Order execution, trades, and money transfers remain hard-blocked in the backend; price alert and watchlist MCP tools are enabled.
+
+### 5. Script CLI Quick Reference
 ```bash
 # Portfolio overview, cash breakdown & +5% targets
 python3 .agents/skills/scalable-portfolio/scripts/portfolio_summary.py
@@ -235,6 +251,9 @@ trading-app/
 ├── .env.example                                     # API keys template for TradingAgents
 ├── .gitignore                                       # Ignores .env, venvs, local dashboard & scratch
 ├── .gitmodules                                      # Submodule config for vendor/tradingagents
+├── apps/
+│   ├── api/                                         # FastAPI backend (Scalable MCP OAuth, Gemini router, TradingAgents)
+│   └── web/                                         # Next.js App Router Trading GPT chat UI (TypeScript strict)
 ├── portfolio_dashboard.html                         # Generated local dashboard (gitignored)
 ├── scratch/                                         # Local working data & ad-hoc scripts (gitignored)
 ├── vendor/
