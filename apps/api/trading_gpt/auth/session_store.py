@@ -58,7 +58,11 @@ class SessionStore:
         self._fernet = Fernet(_derive_fernet_key(secret_key))
         self._signer = URLSafeSerializer(secret_key, salt="trading-gpt-session")
         self._visitor_signer = URLSafeSerializer(secret_key, salt="trading-gpt-visitor")
-        self._db_path = str(db_path) if db_path is not None else ":memory:"
+        if db_path is not None:
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._db_path = str(db_path)
+        else:
+            self._db_path = ":memory:"
         self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
         self._init_schema()
 

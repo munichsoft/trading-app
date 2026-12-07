@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import secrets
+import tempfile
 from functools import lru_cache
 from pathlib import Path
 
@@ -30,6 +31,7 @@ class Settings(BaseSettings):
         default_factory=lambda: secrets.token_urlsafe(32),
         alias="SESSION_SECRET",
     )
+    session_db_path: str = Field(default="", alias="SESSION_DB_PATH")
     public_app_url: str = Field(default="http://localhost:3000", alias="PUBLIC_APP_URL")
     scalable_mcp_url: str = Field(
         default="https://mcp.scalable.capital/mcp",
@@ -59,6 +61,17 @@ class Settings(BaseSettings):
     @property
     def scalable_redirect_uri(self) -> str:
         return f"{self.public_app_url.rstrip('/')}/api/auth/scalable/callback"
+
+    @property
+    def resolved_session_db_path(self) -> Path:
+        custom = self.session_db_path.strip()
+        if custom:
+            return Path(custom)
+        for root in (REPO_ROOT, Path.cwd()):
+            api_dir = root / "apps" / "api"
+            if api_dir.is_dir():
+                return api_dir / ".sessions.db"
+        return Path(tempfile.gettempdir()) / "trading_gpt_sessions.db"
 
 
 @lru_cache

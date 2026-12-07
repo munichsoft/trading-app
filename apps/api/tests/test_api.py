@@ -631,3 +631,43 @@ async def test_fx_rate_and_preferred_currency_in_chat(tmp_path):
         )
         assert chat_res.status_code == 200
         assert any("Preferred display currency: EUR" in instr for instr in captured_instructions)
+
+
+def test_create_app_works_for_non_editable_install_and_custom_session_db_path(tmp_path, monkeypatch):
+    import tempfile
+
+    import trading_gpt.config as cfg_mod
+
+    fake_site_lib = tmp_path / "venv" / "lib"
+    fake_site_lib.mkdir(parents=True)
+    monkeypatch.setattr(cfg_mod, "REPO_ROOT", fake_site_lib)
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path / "sys_tmp"))
+    monkeypatch.chdir(tmp_path)
+
+    custom_db = tmp_path / "render_data" / "nested" / "sessions.db"
+    custom_settings = Settings(
+        GEMINI_API_KEY="fake-key",
+        SESSION_SECRET="test-secret-render",
+        SESSION_DB_PATH=str(custom_db),
+    )
+    app_custom = create_app(settings=custom_settings, llm_backend=FakeLlm())
+    assert app_custom is not None
+    assert custom_db.exists()
+
+    # Without SESSION_DB_PATH when installed in non-editable site-packages and cwd has no apps/api
+    fallback_settings = Settings(
+        GEMINI_API_KEY="fake-key",
+        SESSION_SECRET="test-secret-render-2",
+    )
+    resolved = fallback_settings.resolved_session_db_path
+    assert "venv" not in resolved.parts
+    assert resolved.parent == tmp_path / "sys_tmp"
+    app_fallback = create_app(settings=fallback_settings, llm_backend=FakeLlm())
+    assert app_fallback is not None
+    assert resolved.exists()
+
+    # When cwd is the Render repo root containing apps/api under non-editable install
+    (tmp_path / "apps" / "api").mkdir(parents=True)
+    cwd_settings = Settings(GEMINI_API_KEY="fake-key", SESSION_SECRET="test-secret-render-3")
+    assert cwd_settings.resolved_session_db_path == tmp_path / "apps" / "api" / ".sessions.db"
+    assert create_app(settings=cwd_settings, llm_backend=FakeLlm()) is not None

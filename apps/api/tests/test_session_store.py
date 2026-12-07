@@ -92,3 +92,13 @@ def test_watchlist_persistence_seeds_starter_once_and_isolates_owners(tmp_path):
     assert "ASML" in [i.ticker for i in store.list_watchlist(owner_a, seed_if_new=True)]
     seeded_b = store.list_watchlist(owner_b, seed_if_new=True)
     assert [item.ticker for item in seeded_b] == ["NVDA", "AVGO", "GOOGL", "MU"]
+
+
+def test_session_store_creates_missing_parent_directories(tmp_path):
+    nested_db = tmp_path / "nested" / "missing_dir" / "sessions.db"
+    assert not nested_db.parent.exists()
+    store = SessionStore(secret_key="test-nested-secret", db_path=nested_db)
+    assert nested_db.exists()
+    owner = store.resolve_visitor_id(store.issue_visitor_cookie())
+    assert owner is not None
+    assert len(store.list_watchlist(owner, seed_if_new=True)) == 4

@@ -6,7 +6,6 @@ import json
 import secrets
 import time
 from collections.abc import AsyncIterator, Callable
-from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote
 
@@ -41,7 +40,7 @@ from trading_gpt.broker.watchlist_sync import (
     sync_watchlist_add,
     sync_watchlist_remove,
 )
-from trading_gpt.config import REPO_ROOT, Settings, get_settings
+from trading_gpt.config import Settings, get_settings
 from trading_gpt.tools.research import ResearchToolkit
 
 SESSION_COOKIE_NAME = "tg_session"
@@ -88,7 +87,7 @@ def create_app(
     mcp_backend_factory: Callable[[str], McpBackend] | None = None,
 ) -> FastAPI:
     cfg = settings or get_settings()
-    db_path = Path(REPO_ROOT / "apps" / "api" / ".sessions.db")
+    db_path = cfg.resolved_session_db_path
     store = session_store or SessionStore(secret_key=cfg.session_secret, db_path=db_path)
     oauth = oauth_client or ScalableOAuthClient(mcp_url=cfg.scalable_mcp_url)
     research = toolkit or ResearchToolkit(
