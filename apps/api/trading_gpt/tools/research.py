@@ -7,10 +7,11 @@ import html
 import json
 import os
 import re
+import time
 import urllib.request
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
 
 import yfinance as yf
@@ -32,6 +33,12 @@ class MarketDataProvider(Protocol):
     def fetch_eur_usd_rate(self) -> float: ...
 
     def fetch_sec_submissions(self, ticker: str) -> dict[str, Any]: ...
+
+    def search_market_quotes(self, query: str, limit: int = 8) -> list[dict[str, Any]]: ...
+
+    def fetch_quote_brief(self, ticker: str) -> dict[str, Any]: ...
+
+    def fetch_ticker_news(self, ticker: str, limit: int = 6) -> list[dict[str, Any]]: ...
 
 
 class DebateRunner(Protocol):
@@ -180,6 +187,38 @@ def _strip_html_excerpt(raw_html: str, max_chars: int = 1200) -> str:
     return collapsed[:max_chars] + ("..." if len(collapsed) > max_chars else "")
 
 
+def _opt_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+        return num if num == num else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _extract_live_quote_from_info(info: dict[str, Any]) -> tuple[float | None, float | None, float | None]:
+    """Return (live_price, previous_close, change_pct) honoring active PRE/POST/REGULAR market state."""
+    market_state = str(info.get("marketState") or "").upper()
+    reg_price = _opt_float(info.get("regularMarketPrice") or info.get("currentPrice"))
+    reg_prev = _opt_float(info.get("regularMarketPreviousClose") or info.get("previousClose"))
+    reg_pct = _opt_float(info.get("regularMarketChangePercent"))
+
+    if market_state == "PRE":
+        pre_price = _opt_float(info.get("preMarketPrice"))
+        if pre_price is not None and pre_price > 0:
+            pre_pct = _opt_float(info.get("preMarketChangePercent"))
+            return pre_price, (reg_price or reg_prev), pre_pct
+
+    if market_state in {"POST", "POSTPOST"}:
+        post_price = _opt_float(info.get("postMarketPrice"))
+        if post_price is not None and post_price > 0:
+            post_pct = _opt_float(info.get("postMarketChangePercent"))
+            return post_price, (reg_price or reg_prev), post_pct
+
+    return reg_price, reg_prev, reg_pct
+
+
 class LiveMarketDataProvider:
     """Real yfinance + open.er-api + SEC EDGAR data provider."""
 
@@ -191,7 +230,8 @@ class LiveMarketDataProvider:
         info = tk.info or {}
         hist = tk.history(period="1y")
         closes = [float(x) for x in hist["Close"].dropna().tolist()] if not hist.empty else []
-        current_price = float(info.get("currentPrice") or (closes[-1] if closes else 0.0))
+        live_price, _prev, _pct = _extract_live_quote_from_info(info)
+        current_price = float(live_price or (closes[-1] if closes else 0.0))
 
         next_earnings: str | None = None
         try:
@@ -220,7 +260,7 @@ class LiveMarketDataProvider:
             "closes": closes,
         }
 
-    def fetch_eur_usd_rate(self) -> float:
+    def fetch_eur_rates(self) -> dict[str, float]:
         try:
             req = urllib.request.Request(
                 "https://open.er-api.com/v6/latest/EUR",
@@ -228,9 +268,15 @@ class LiveMarketDataProvider:
             )
             with urllib.request.urlopen(req, timeout=4) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-                return float(data.get("rates", {}).get("USD", 1.085))
+                rates = data.get("rates", {})
+                if isinstance(rates, dict) and rates.get("USD"):
+                    return {str(k).upper(): float(v) for k, v in rates.items() if float(v) > 0}
         except Exception:
-            return 1.085
+            pass
+        return {"EUR": 1.0, "USD": 1.085, "CHF": 0.935, "GBP": 0.85}
+
+    def fetch_eur_usd_rate(self) -> float:
+        return float(self.fetch_eur_rates().get("USD", 1.085))
 
     def _fetch_sec_excerpt(self, cik_num: str, acc_clean: str, doc: str) -> str:
         if not cik_num or not acc_clean or not doc:
@@ -299,6 +345,98 @@ class LiveMarketDataProvider:
             "entity_name": str(sub.get("name") or clean),
             "recent_filings": filings,
         }
+
+    def search_market_quotes(self, query: str, limit: int = 8) -> list[dict[str, Any]]:
+        clean = query.strip()
+        if not clean:
+            return []
+        try:
+            search = yf.Search(clean, max_results=max(limit, 8))
+            quotes = list(getattr(search, "quotes", []) or [])
+        except Exception:
+            quotes = []
+        if not quotes and len(clean) <= 10 and " " not in clean:
+            # Fallback to direct ticker check when yfinance Search yields nothing
+            brief = self.fetch_quote_brief(clean)
+            if brief.get("price") is not None:
+                return [
+                    {
+                        "symbol": brief["ticker"],
+                        "shortname": brief.get("name") or brief["ticker"],
+                        "quoteType": "EQUITY",
+                        "exchDisp": brief.get("exchange") or "",
+                    }
+                ]
+        return quotes[:limit]
+
+    def fetch_quote_brief(self, ticker: str) -> dict[str, Any]:
+        clean = ticker.upper().strip()
+        tk = yf.Ticker(clean)
+        price: float | None = None
+        prev_close: float | None = None
+        explicit_pct: float | None = None
+        currency = "USD"
+        name = clean
+        exchange = ""
+
+        try:
+            info = tk.info or {}
+            name = str(info.get("shortName") or info.get("longName") or name)
+            currency = str(info.get("currency") or currency)
+            exchange = str(info.get("exchange") or info.get("fullExchangeName") or exchange)
+            price, prev_close, explicit_pct = _extract_live_quote_from_info(info)
+        except Exception:
+            pass
+
+        if price is None or not exchange:
+            try:
+                fast = tk.fast_info
+                if price is None:
+                    price = _opt_float(fast.get("lastPrice") or fast.get("last_price"))
+                if prev_close is None:
+                    prev_close = _opt_float(fast.get("previousClose") or fast.get("previous_close"))
+                if fast.get("currency") and currency == "USD":
+                    currency = str(fast.get("currency"))
+                if fast.get("exchange") and not exchange:
+                    exchange = str(fast.get("exchange"))
+            except Exception:
+                pass
+
+        if price is None:
+            closes = self._read_recent_closes(tk)
+            if closes:
+                price = closes[-1]
+                if prev_close is None and len(closes) >= 2:
+                    prev_close = closes[-2]
+
+        return {
+            "ticker": clean,
+            "name": name,
+            "exchange": exchange,
+            "currency": currency,
+            "price": price,
+            "previous_close": prev_close,
+            "change_pct": explicit_pct,
+        }
+
+    def _read_recent_closes(self, ticker_obj: Any) -> list[float]:
+        try:
+            hist = ticker_obj.history(period="5d")
+            if hist.empty:
+                return []
+            return [float(x) for x in hist["Close"].dropna().tolist()]
+        except Exception:
+            return []
+
+    def fetch_ticker_news(self, ticker: str, limit: int = 6) -> list[dict[str, Any]]:
+        clean = ticker.upper().strip()
+        if not clean:
+            return []
+        try:
+            items = yf.Ticker(clean).news or []
+            return list(items)[:limit]
+        except Exception:
+            return []
 
 
 class LiveTradingAgentsDebateRunner:
@@ -383,6 +521,51 @@ class ResearchToolkit:
         self._provider = data_provider or LiveMarketDataProvider()
         self._debate_runner = debate_runner or LiveTradingAgentsDebateRunner(model=gemini_model)
         self._gemini_api_key = gemini_api_key
+        self._fx_cache: tuple[float, float] | None = None
+        self._fx_rates_cache: tuple[dict[str, float], float] | None = None
+
+    async def get_eur_usd_rate(self) -> float:
+        """Return live EUR->USD exchange rate cached up to 15 minutes with safe fallback."""
+        now = time.monotonic()
+        if self._fx_cache is not None:
+            cached_rate, fetched_at = self._fx_cache
+            if (now - fetched_at) < 900.0 and cached_rate > 0:
+                return cached_rate
+        rate_fn = getattr(self._provider, "fetch_eur_usd_rate", None)
+        if not callable(rate_fn):
+            return 1.085
+        try:
+            rate = float(await asyncio.to_thread(rate_fn))
+        except Exception:
+            return 1.085
+        if rate <= 0:
+            return 1.085
+        self._fx_cache = (rate, now)
+        return rate
+
+    async def get_fx_rates(self) -> dict[str, float]:
+        """Return EUR-base FX rates map (EUR=1.0, USD=..., CHF=..., GBP=...) cached 15 min."""
+        now = time.monotonic()
+        if self._fx_rates_cache is not None:
+            cached_map, fetched_at = self._fx_rates_cache
+            if (now - fetched_at) < 900.0 and cached_map.get("USD", 0.0) > 0:
+                return dict(cached_map)
+        rates_fn = getattr(self._provider, "fetch_eur_rates", None)
+        if callable(rates_fn):
+            try:
+                raw_map = await asyncio.to_thread(rates_fn)
+                if isinstance(raw_map, dict) and float(raw_map.get("USD", 0.0)) > 0:
+                    clean = {str(k).upper(): float(v) for k, v in raw_map.items() if float(v) > 0}
+                    clean["EUR"] = 1.0
+                    self._fx_rates_cache = (clean, now)
+                    self._fx_cache = (clean["USD"], now)
+                    return dict(clean)
+            except Exception:
+                pass
+        usd_rate = await self.get_eur_usd_rate()
+        fallback = {"EUR": 1.0, "USD": usd_rate, "CHF": 0.935, "GBP": 0.85}
+        self._fx_rates_cache = (fallback, now)
+        return dict(fallback)
 
     async def get_quick_metrics(self, ticker: str) -> StockMetrics:
         snap = await asyncio.to_thread(self._provider.fetch_ticker_snapshot, ticker)
@@ -524,3 +707,234 @@ class ResearchToolkit:
             investment_plan=str(raw.get("investment_plan", "")),
             final_trade_decision=str(raw.get("final_trade_decision", "")),
         )
+
+    async def search_stocks(self, query: str, limit: int = 8) -> list[dict[str, str]]:
+        clean = query.strip()
+        if not clean:
+            return []
+        raw_quotes = await asyncio.to_thread(self._provider.search_market_quotes, clean, limit)
+        ranked: list[tuple[int, int, dict[str, str]]] = []
+        seen: set[str] = set()
+        for idx, q in enumerate(raw_quotes):
+            if not isinstance(q, dict):
+                continue
+            qtype = str(q.get("quoteType") or q.get("typeDisp") or "EQUITY").upper()
+            if qtype not in _ALLOWED_SEARCH_QUOTE_TYPES:
+                continue
+            sym = str(q.get("symbol") or "").upper().strip()
+            if not sym or sym in seen:
+                continue
+            seen.add(sym)
+            exch = str(q.get("exchDisp") or q.get("exchange") or "")
+            ranked.append(
+                (
+                    _search_exchange_priority(sym, exch, qtype),
+                    idx,
+                    {
+                        "symbol": sym,
+                        "name": str(q.get("shortname") or q.get("longname") or sym),
+                        "exchange": exch,
+                        "quote_type": qtype,
+                        "sector": str(q.get("sectorDisp") or q.get("sector") or ""),
+                    },
+                )
+            )
+        ranked.sort(key=lambda item: (item[0], item[1]))
+        return [entry for _prio, _idx, entry in ranked[:limit]]
+
+    async def get_watchlist_quotes(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not items:
+            return []
+
+        async def _quote_one(item: dict[str, Any]) -> dict[str, Any]:
+            ticker = str(item["ticker"]).upper().strip()
+            base_name = str(item.get("name") or ticker)
+            base_exchange = str(item.get("exchange") or "")
+            base_isin = str(item.get("isin") or "")
+            try:
+                brief = await asyncio.to_thread(self._provider.fetch_quote_brief, ticker)
+                raw_price = brief.get("price")
+                prev_close = brief.get("previous_close")
+                explicit_pct = brief.get("change_pct")
+                price = round(float(raw_price), 2) if raw_price is not None else None
+                change_pct: float | None = None
+                if explicit_pct is not None:
+                    change_pct = round(float(explicit_pct), 2)
+                elif price is not None and prev_close is not None and float(prev_close) > 0:
+                    prev_f = float(prev_close)
+                    change_pct = round(((price - prev_f) / prev_f) * 100, 2)
+                return {
+                    "ticker": ticker,
+                    "name": str(brief.get("name") or base_name),
+                    "exchange": str(brief.get("exchange") or base_exchange),
+                    "isin": base_isin,
+                    "currency": str(brief.get("currency") or "USD"),
+                    "price": price,
+                    "change_pct": change_pct,
+                }
+            except Exception:
+                return {
+                    "ticker": ticker,
+                    "name": base_name,
+                    "exchange": base_exchange,
+                    "isin": base_isin,
+                    "currency": "USD",
+                    "price": None,
+                    "change_pct": None,
+                }
+
+        return list(await asyncio.gather(*(_quote_one(item) for item in items)))
+
+    async def get_watchlist_news(
+        self,
+        tickers: list[str],
+        limit_per_ticker: int = 6,
+    ) -> list[dict[str, Any]]:
+        clean_tickers = list(dict.fromkeys(t.upper().strip() for t in tickers if t.strip()))
+        if not clean_tickers:
+            return []
+
+        raw_lists = await asyncio.gather(
+            *(asyncio.to_thread(self._provider.fetch_ticker_news, t, limit_per_ticker) for t in clean_tickers)
+        )
+        deduped: dict[str, tuple[float, dict[str, Any]]] = {}
+        for ticker, articles in zip(clean_tickers, raw_lists, strict=True):
+            _merge_ticker_news(deduped, ticker, articles)
+
+        ranked = sorted(
+            deduped.values(),
+            key=lambda pair: (0 if pair[1]["importance"] == "important" else 1, -pair[0]),
+        )
+        return [article for _epoch, article in ranked]
+
+
+_PRIMARY_US_EXCHANGES = frozenset({"NMS", "NYQ", "NAS", "NGM", "ASE", "PCX", "NASDAQ", "NYSE"})
+_EUR_EXCHANGES = frozenset({"GER", "FRA", "ETR", "XETRA", "PAR", "AMS", "MIL", "BRU"})
+_DEPRIORITIZED_EXCHANGES = frozenset({"EBS", "SWX", "MEX", "CCC"})
+
+
+def _search_exchange_priority(symbol: str, exchange: str, quote_type: str) -> int:
+    if quote_type == "CRYPTOCURRENCY" or symbol.endswith("-USD"):
+        return 3
+    upper_ex = exchange.upper()
+    if symbol.endswith((".SW", ".MX")) or upper_ex in _DEPRIORITIZED_EXCHANGES:
+        return 2
+    if "." not in symbol and (upper_ex in _PRIMARY_US_EXCHANGES or not upper_ex):
+        return 0
+    if symbol.endswith((".DE", ".F", ".PA", ".AS", ".MI")) or upper_ex in _EUR_EXCHANGES:
+        return 0
+    return 1
+
+
+_ALLOWED_SEARCH_QUOTE_TYPES = frozenset({"EQUITY", "ETF", "CRYPTOCURRENCY", "MUTUALFUND"})
+
+_NEWS_CATEGORY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "Earnings",
+        re.compile(
+            r"\b(earnings|q[1-4]|eps|revenue|quarterly|beats?|miss(?:es|ed)?|guidance|outlook|forecast)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "Analyst Rating",
+        re.compile(
+            r"\b(upgrades?|downgrades?|price target|analyst|rating|overweight|outperform|underperform|initiates?|slashes)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "Corporate Action",
+        re.compile(
+            r"\b(acquisitions?|acquires|merger|buyout|buyback|dividends?|stock split|partnership|ceo|cfo)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "Regulatory / SEC",
+        re.compile(
+            r"\b(sec|fda|antitrust|lawsuit|tariffs?|investigation|10-[kq]|8-k)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+
+def _classify_news_importance(title: str, summary: str) -> tuple[Literal["important", "general"], str]:
+    haystack = f"{title} {summary}"
+    for tag, pattern in _NEWS_CATEGORY_PATTERNS:
+        if pattern.search(haystack):
+            return "important", tag
+    return "general", "Market News"
+
+
+def _parse_iso_epoch(pub_date: str) -> float:
+    if not pub_date:
+        return 0.0
+    try:
+        dt = datetime.fromisoformat(pub_date.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _merge_ticker_news(
+    deduped: dict[str, tuple[float, dict[str, Any]]],
+    ticker: str,
+    articles: list[Any],
+) -> None:
+    for raw in articles:
+        normalized = _normalize_news_article(ticker, raw)
+        if normalized is None:
+            continue
+        epoch, article = normalized
+        dedupe_key = article["url"] or article["title"].lower()
+        existing_pair = deduped.get(dedupe_key)
+        if existing_pair is not None:
+            if ticker not in existing_pair[1]["tickers"]:
+                existing_pair[1]["tickers"].append(ticker)
+            continue
+        deduped[dedupe_key] = (epoch, article)
+
+
+def _normalize_news_article(ticker: str, raw: Any) -> tuple[float, dict[str, Any]] | None:
+    if not isinstance(raw, dict):
+        return None
+    content = raw.get("content") if isinstance(raw.get("content"), dict) else raw
+    title = str(content.get("title") or "").strip()
+    if not title:
+        return None
+    summary = str(content.get("summary") or content.get("description") or "").strip()
+    pub_date = str(content.get("pubDate") or content.get("displayTime") or "").strip()
+
+    provider_obj = content.get("provider")
+    publisher = (
+        str(provider_obj.get("displayName") or "")
+        if isinstance(provider_obj, dict)
+        else str(content.get("publisher") or "")
+    )
+    click_url = content.get("clickThroughUrl")
+    canon_url = content.get("canonicalUrl")
+    url = ""
+    if isinstance(click_url, dict) and click_url.get("url"):
+        url = str(click_url["url"])
+    elif isinstance(canon_url, dict) and canon_url.get("url"):
+        url = str(canon_url["url"])
+    elif content.get("link"):
+        url = str(content["link"])
+
+    importance, category_tag = _classify_news_importance(title, summary)
+    article = {
+        "id": str(raw.get("id") or content.get("id") or url or title),
+        "tickers": [ticker],
+        "title": title,
+        "summary": summary,
+        "publisher": publisher or "Market Feed",
+        "published_at": pub_date,
+        "url": url,
+        "importance": importance,
+        "category_tag": category_tag,
+    }
+    return _parse_iso_epoch(pub_date), article

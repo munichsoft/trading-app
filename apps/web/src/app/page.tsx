@@ -4,6 +4,7 @@ import type { FormEvent, ReactNode } from "react";
 import { useEffect, useRef, useState } from "react";
 import {
   Activity,
+  Bookmark,
   Bot,
   Briefcase,
   Check,
@@ -11,6 +12,8 @@ import {
   Copy,
   Link2,
   LogOut,
+  MessageSquare,
+  Newspaper,
   RotateCcw,
   Send,
   ShieldAlert,
@@ -21,15 +24,35 @@ import {
 } from "lucide-react";
 
 import { MarkdownContent } from "@/components/MarkdownContent";
+import { StockSearchBar } from "@/components/StockSearchBar";
+import { WatchlistNewsPanel } from "@/components/WatchlistNewsPanel";
+import { WatchlistSidebar } from "@/components/WatchlistSidebar";
 import { WidgetRenderer } from "@/components/WidgetRenderer";
 import {
+  addWatchlistTicker,
+  fetchFxRate,
   fetchHealthStatus,
   fetchPortfolioSummary,
   fetchScalableStatus,
+  fetchWatchlist,
+  fetchWatchlistNews,
+  importScalableHoldingsToWatchlist,
   logoutScalable,
+  removeWatchlistTicker,
   streamChatTurn,
 } from "@/lib/chatClient";
-import type { ChatMessage, HealthStatus, ScalableStatus, WidgetPayload } from "@/lib/types";
+import { DEFAULT_EUR_USD_RATE } from "@/lib/formatters";
+import { isTickerWatched } from "@/lib/newsHelpers";
+import type {
+  ChatMessage,
+  DisplayCurrency,
+  HealthStatus,
+  NewsArticleItem,
+  ScalableStatus,
+  StockSearchItem,
+  WatchlistSidebarItem,
+  WidgetPayload,
+} from "@/lib/types";
 import {
   formatActivitySummaryText,
   markAllToolsStopped,
@@ -149,10 +172,78 @@ export default function TradingGptPage(): ReactNode {
   });
   const [health, setHealth] = useState<HealthStatus | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
+  const [watchlist, setWatchlist] = useState<WatchlistSidebarItem[]>([]);
+  const [watchlistLoading, setWatchlistLoading] = useState<boolean>(true);
+  const [busyWatchTicker, setBusyWatchTicker] = useState<string | null>(null);
+  const [importingHoldings, setImportingHoldings] = useState<boolean>(false);
+  const [selectedNewsTicker, setSelectedNewsTicker] = useState<string | null>(null);
+  const [newsArticles, setNewsArticles] = useState<NewsArticleItem[]>([]);
+  const [newsLoading, setNewsLoading] = useState<boolean>(false);
+  const [mobilePanel, setMobilePanel] = useState<"chat" | "watchlist" | "news">("chat");
+  const [displayCurrency, setDisplayCurrency] = useState<DisplayCurrency>("USD");
+  const [needsCurrencyChoice, setNeedsCurrencyChoice] = useState<boolean>(false);
+  const [eurUsdRate, setEurUsdRate] = useState<number>(DEFAULT_EUR_USD_RATE);
+  const [ratesPerEur, setRatesPerEur] = useState<Readonly<Record<string, number>> | undefined>(
+    undefined,
+  );
   const abortRef = useRef<AbortController | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
 
+  function handleSelectCurrency(next: DisplayCurrency): void {
+    setDisplayCurrency(next);
+    setNeedsCurrencyChoice(false);
+    try {
+      window.localStorage.setItem("trading_gpt_currency", next);
+    } catch {
+      // localStorage unavailable
+    }
+  }
+
+  async function refreshNewsForTickers(tickers: readonly string[]): Promise<void> {
+    if (tickers.length === 0) {
+      setNewsArticles([]);
+      return;
+    }
+    setNewsLoading(true);
+    try {
+      const res = await fetchWatchlistNews(tickers);
+      if (res.ok) {
+        setNewsArticles(res.data);
+      } else {
+        setBannerError(`Failed to load watchlist news: ${res.error}`);
+      }
+    } finally {
+      setNewsLoading(false);
+    }
+  }
+
+  async function refreshWatchlistAndNews(): Promise<void> {
+    setWatchlistLoading(true);
+    try {
+      const res = await fetchWatchlist();
+      if (res.ok) {
+        setWatchlist(res.data);
+        await refreshNewsForTickers(res.data.map((i) => i.ticker));
+      } else {
+        setBannerError(`Failed to load watchlist: ${res.error}`);
+      }
+    } finally {
+      setWatchlistLoading(false);
+    }
+  }
+
   useEffect(() => {
+    try {
+      const savedCurrency = window.localStorage.getItem("trading_gpt_currency");
+      if (savedCurrency === "USD" || savedCurrency === "EUR") {
+        setDisplayCurrency(savedCurrency);
+      } else {
+        setNeedsCurrencyChoice(true);
+      }
+    } catch {
+      setNeedsCurrencyChoice(true);
+    }
+
     const params = new URLSearchParams(window.location.search);
     const authErr = params.get("auth_error");
     if (authErr) {
@@ -172,11 +263,93 @@ export default function TradingGptPage(): ReactNode {
         setHealth(res.data);
       }
     });
+    void fetchFxRate().then((res) => {
+      if (res.ok) {
+        setEurUsdRate(res.data.eur_usd);
+        if (res.data.rates_per_eur) {
+          setRatesPerEur(res.data.rates_per_eur);
+        }
+      }
+    });
+    void refreshWatchlistAndNews();
+    // Initial mount load only
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
+
+  async function handleToggleSearchWatchlist(item: StockSearchItem): Promise<void> {
+    setBannerError(null);
+    if (isTickerWatched(watchlist, item.symbol)) {
+      await handleRemoveWatchlistTicker(item.symbol);
+      return;
+    }
+    const res = await addWatchlistTicker({
+      ticker: item.symbol,
+      name: item.name,
+      exchange: item.exchange,
+    });
+    if (!res.ok) {
+      setBannerError(`Could not add ${item.symbol}: ${res.error}`);
+      return;
+    }
+    const nextList = [...watchlist.filter((w) => w.ticker !== res.data.item.ticker), res.data.item];
+    setWatchlist(nextList);
+    await refreshNewsForTickers(nextList.map((i) => i.ticker));
+  }
+
+  async function handleRemoveWatchlistTicker(ticker: string): Promise<void> {
+    setBusyWatchTicker(ticker);
+    try {
+      const res = await removeWatchlistTicker(ticker);
+      if (!res.ok) {
+        setBannerError(`Could not remove ${ticker}: ${res.error}`);
+        return;
+      }
+      const nextList = watchlist.filter((w) => w.ticker.toUpperCase() !== ticker.toUpperCase());
+      setWatchlist(nextList);
+      if (selectedNewsTicker?.toUpperCase() === ticker.toUpperCase()) {
+        setSelectedNewsTicker(null);
+      }
+      await refreshNewsForTickers(nextList.map((i) => i.ticker));
+    } finally {
+      setBusyWatchTicker((cur) => (cur === ticker ? null : cur));
+    }
+  }
+
+  async function handleImportScalableHoldings(): Promise<void> {
+    setBannerError(null);
+    setImportingHoldings(true);
+    try {
+      const res = await importScalableHoldingsToWatchlist();
+      if (!res.ok) {
+        setBannerError(`Holdings import failed: ${res.error}`);
+        return;
+      }
+      setWatchlist(res.data.items);
+      await refreshNewsForTickers(res.data.items.map((i) => i.ticker));
+    } finally {
+      setImportingHoldings(false);
+    }
+  }
+
+  function handleAnalyzeStock(symbol: string, name: string): void {
+    setMobilePanel("chat");
+    void sendPrompt(
+      `Analyze ${name} (${symbol}) on valuation, RSI-14, 50/200-day SMA, key catalysts, and recent risk factors.`,
+    );
+  }
+
+  function handleAskAboutNews(article: NewsArticleItem): void {
+    const primaryTicker = article.tickers[0] ?? "";
+    const scope = primaryTicker ? `${primaryTicker} regarding ` : "";
+    setMobilePanel("chat");
+    void sendPrompt(
+      `Analyze the impact on ${scope}this headline: "${article.title}" (${article.publisher}).`,
+    );
+  }
 
   async function handleDisconnect(): Promise<void> {
     const res = await logoutScalable();
@@ -189,6 +362,7 @@ export default function TradingGptPage(): ReactNode {
 
   async function handleLoadPortfolioSnapshot(): Promise<void> {
     setBannerError(null);
+    setMobilePanel("chat");
     const res = await fetchPortfolioSummary();
     if (!res.ok) {
       setBannerError(`Portfolio check failed: ${res.error}`);
@@ -224,6 +398,15 @@ export default function TradingGptPage(): ReactNode {
     handleStop();
     setBannerError(null);
     setMessages([]);
+  }
+
+  function handleGoHome(): void {
+    handleStop();
+    setBannerError(null);
+    setInput("");
+    setMessages([]);
+    setSelectedNewsTicker(null);
+    setMobilePanel("chat");
   }
 
   async function handleCopyMessage(id: string, text: string): Promise<void> {
@@ -286,6 +469,7 @@ export default function TradingGptPage(): ReactNode {
       for await (const ev of streamChatTurn({
         messages: historyForApi,
         deepDebate: useDeepDebate,
+        preferredCurrency: displayCurrency,
         signal: controller.signal,
       })) {
         setMessages((prev) =>
@@ -348,12 +532,19 @@ export default function TradingGptPage(): ReactNode {
   }
 
   return (
-    <div className="mx-auto flex min-h-screen max-w-5xl flex-col px-4 py-5">
-      <header className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/10 bg-slate-900/75 px-5 py-3.5 shadow-lg backdrop-blur-md">
-        <div>
+    <div className="mx-auto flex h-screen max-w-[1600px] flex-col overflow-hidden px-4 py-4">
+      <header className="relative z-30 mb-3 flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/10 bg-slate-900/75 px-4 py-3 shadow-lg backdrop-blur-md">
+        <div className="shrink-0">
           <div className="flex items-center gap-2.5">
-            <h1 className="bg-gradient-to-r from-sky-400 to-teal-300 bg-clip-text text-xl font-bold text-transparent">
-              Trading GPT
+            <h1 className="leading-none">
+              <button
+                type="button"
+                onClick={handleGoHome}
+                title="Return to Trading GPT Home"
+                className="cursor-pointer bg-gradient-to-r from-sky-400 to-teal-300 bg-clip-text text-xl font-bold text-transparent transition hover:opacity-85 focus:outline-none"
+              >
+                Trading GPT
+              </button>
             </h1>
             <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
               No Trade Execution
@@ -364,12 +555,46 @@ export default function TradingGptPage(): ReactNode {
               </span>
             ) : null}
           </div>
-          <p className="mt-0.5 text-xs text-slate-400">
+          <button
+            type="button"
+            onClick={handleGoHome}
+            title="Return to Trading GPT Home"
+            className="mt-0.5 block cursor-pointer text-left text-xs text-slate-400 transition hover:text-slate-200 focus:outline-none"
+          >
             Scalable Capital MCP OAuth + Gemini Research &amp; 12-Agent TradingAgents
-          </p>
+          </button>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="order-3 w-full lg:order-2 lg:max-w-md lg:flex-1 xl:max-w-lg">
+          <StockSearchBar
+            watchlistItems={watchlist}
+            onToggleWatchlist={handleToggleSearchWatchlist}
+            onAnalyzeStock={handleAnalyzeStock}
+          />
+        </div>
+
+        <div className="order-2 flex flex-wrap items-center gap-2 lg:order-3">
+          <div
+            role="group"
+            aria-label="Display currency"
+            className="inline-flex items-center rounded-xl border border-white/15 bg-slate-950/60 p-0.5 text-xs"
+          >
+            {(["USD", "EUR"] as const).map((ccy) => (
+              <button
+                key={ccy}
+                type="button"
+                onClick={() => handleSelectCurrency(ccy)}
+                className={`rounded-lg px-2.5 py-1 font-semibold transition ${
+                  displayCurrency === ccy
+                    ? "bg-sky-400 text-slate-950 shadow-sm"
+                    : "text-slate-300 hover:text-white"
+                }`}
+              >
+                {ccy === "USD" ? "$ USD" : "€ EUR"}
+              </button>
+            ))}
+          </div>
+
           {messages.length > 0 ? (
             <button
               type="button"
@@ -426,8 +651,32 @@ export default function TradingGptPage(): ReactNode {
         </div>
       </header>
 
+      {needsCurrencyChoice ? (
+        <div className="mb-3 flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-400/35 bg-sky-500/10 px-4 py-2.5 text-xs text-sky-100">
+          <span>
+            Choose your preferred display currency for quotes, watchlist prices, and widgets (switch any time in the header):
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => handleSelectCurrency("USD")}
+              className="rounded-lg border border-sky-400/40 bg-sky-400/20 px-3 py-1 font-semibold text-sky-100 transition hover:bg-sky-400 hover:text-slate-950"
+            >
+              $ USD
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSelectCurrency("EUR")}
+              className="rounded-lg border border-teal-400/40 bg-teal-400/20 px-3 py-1 font-semibold text-teal-100 transition hover:bg-teal-400 hover:text-slate-950"
+            >
+              € EUR
+            </button>
+          </div>
+        </div>
+      ) : null}
+
       {bannerError ? (
-        <div className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-500/15 px-4 py-2.5 text-xs text-rose-200">
+        <div className="mb-3 flex shrink-0 items-center justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-500/15 px-4 py-2.5 text-xs text-rose-200">
           <span className="flex items-center gap-2">
             <ShieldAlert className="h-4 w-4 shrink-0" />
             {bannerError}
@@ -442,7 +691,81 @@ export default function TradingGptPage(): ReactNode {
         </div>
       ) : null}
 
-      <main className="flex-1 space-y-5 overflow-y-auto pb-6">
+      <div className="mb-3 flex shrink-0 items-center gap-1.5 rounded-xl border border-white/10 bg-slate-900/70 p-1 xl:hidden">
+        <button
+          type="button"
+          onClick={() => setMobilePanel("chat")}
+          className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+            mobilePanel === "chat"
+              ? "bg-sky-500/20 text-sky-200"
+              : "text-slate-400 hover:text-slate-200"
+          }`}
+        >
+          <MessageSquare className="h-3.5 w-3.5" />
+          Chat
+        </button>
+        <button
+          type="button"
+          onClick={() => setMobilePanel("watchlist")}
+          className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition lg:hidden ${
+            mobilePanel === "watchlist"
+              ? "bg-sky-500/20 text-sky-200"
+              : "text-slate-400 hover:text-slate-200"
+          }`}
+        >
+          <Bookmark className="h-3.5 w-3.5" />
+          Watchlist ({watchlist.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setMobilePanel("news")}
+          className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+            mobilePanel === "news"
+              ? "bg-sky-500/20 text-sky-200"
+              : "text-slate-400 hover:text-slate-200"
+          }`}
+        >
+          <Newspaper className="h-3.5 w-3.5" />
+          News ({newsArticles.length})
+        </button>
+      </div>
+
+      <div className="relative z-10 grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)] gap-4 overflow-hidden lg:grid-cols-[270px_minmax(0,1fr)] xl:grid-cols-[270px_minmax(0,1fr)_340px]">
+        <div
+          className={`${
+            mobilePanel === "watchlist" ? "block" : "hidden"
+          } min-h-0 overflow-hidden lg:block`}
+        >
+          <WatchlistSidebar
+            items={watchlist}
+            loading={watchlistLoading}
+            scalableConnected={authStatus.connected}
+            importing={importingHoldings}
+            selectedTicker={selectedNewsTicker}
+            busyTicker={busyWatchTicker}
+            displayCurrency={displayCurrency}
+            eurUsdRate={eurUsdRate}
+            ratesPerEur={ratesPerEur}
+            onSelectTicker={(tk) => {
+              setSelectedNewsTicker(tk);
+            }}
+            onRemoveTicker={handleRemoveWatchlistTicker}
+            onImportScalable={handleImportScalableHoldings}
+            onAnalyzeTicker={handleAnalyzeStock}
+            onRefresh={refreshWatchlistAndNews}
+          />
+        </div>
+
+        <div
+          className={`${
+            mobilePanel === "news"
+              ? "hidden"
+              : mobilePanel === "watchlist"
+                ? "hidden lg:flex"
+                : "flex"
+          } min-h-0 flex-1 flex-col xl:flex`}
+        >
+          <main className="min-h-0 flex-1 space-y-5 overflow-y-auto pr-1 pb-4">
         {messages.length === 0 ? (
           <div className="rounded-2xl border border-white/10 bg-slate-900/55 p-6 shadow-xl backdrop-blur-md">
             <h2 className="text-base font-semibold text-white">
@@ -541,7 +864,13 @@ export default function TradingGptPage(): ReactNode {
                           <ToolPillList tools={msg.tools} keyPrefix={`${msg.id}-all`} showErrors />
                         ) : null}
                         {rawBrokerWidgets.map((w, idx) => (
-                          <WidgetRenderer key={`${msg.id}-raw-${idx}`} widget={w} />
+                          <WidgetRenderer
+                            key={`${msg.id}-raw-${idx}`}
+                            widget={w}
+                            displayCurrency={displayCurrency}
+                            eurUsdRate={eurUsdRate}
+                            ratesPerEur={ratesPerEur}
+                          />
                         ))}
                       </div>
                     </details>
@@ -561,7 +890,13 @@ export default function TradingGptPage(): ReactNode {
                   ) : null}
 
                   {primaryWidgets.map((w, idx) => (
-                    <WidgetRenderer key={`${msg.id}-w-${idx}`} widget={w} />
+                    <WidgetRenderer
+                      key={`${msg.id}-w-${idx}`}
+                      widget={w}
+                      displayCurrency={displayCurrency}
+                      eurUsdRate={eurUsdRate}
+                      ratesPerEur={ratesPerEur}
+                    />
                   ))}
 
                   {msg.statusText ? (
@@ -610,59 +945,76 @@ export default function TradingGptPage(): ReactNode {
             );
           })
         )}
-        <div ref={endRef} />
-      </main>
+            <div ref={endRef} />
+          </main>
 
-      <form
-        onSubmit={handleSubmit}
-        className="sticky bottom-3 rounded-2xl border border-white/15 bg-slate-900/90 p-3 shadow-2xl backdrop-blur-xl"
-      >
-        <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
-          <input
-            type="text"
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            placeholder="Ask about any stock, technicals, SEC filings, watchlist, or your Scalable portfolio..."
-            className="flex-1 bg-transparent px-2 py-1.5 text-sm text-white placeholder-slate-400 focus:outline-none"
-          />
+          <form
+            onSubmit={handleSubmit}
+            className="mt-3 shrink-0 rounded-2xl border border-white/15 bg-slate-900/90 p-3 shadow-2xl backdrop-blur-xl"
+          >
+            <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
+              <input
+                type="text"
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                placeholder="Ask about any stock, technicals, SEC filings, watchlist, or your Scalable portfolio..."
+                className="flex-1 bg-transparent px-2 py-1.5 text-sm text-white placeholder-slate-400 focus:outline-none"
+              />
 
-          <div className="flex items-center justify-between gap-2 sm:justify-end">
-            <button
-              type="button"
-              onClick={() => setDeepDebate((v) => !v)}
-              title="Enable 12-agent TradingAgents LangGraph Bull vs Bear debate (rate-limited)"
-              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
-                deepDebate
-                  ? "border-purple-400/50 bg-purple-500/20 text-purple-200"
-                  : "border-white/10 bg-white/5 text-slate-300 hover:bg-white/10"
-              }`}
-            >
-              <Sparkles className="h-3.5 w-3.5" />
-              Deep Debate {deepDebate ? "ON" : "OFF"}
-            </button>
+              <div className="flex items-center justify-between gap-2 sm:justify-end">
+                <button
+                  type="button"
+                  onClick={() => setDeepDebate((v) => !v)}
+                  title="Enable 12-agent TradingAgents LangGraph Bull vs Bear debate (rate-limited)"
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
+                    deepDebate
+                      ? "border-purple-400/50 bg-purple-500/20 text-purple-200"
+                      : "border-white/10 bg-white/5 text-slate-300 hover:bg-white/10"
+                  }`}
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  Deep Debate {deepDebate ? "ON" : "OFF"}
+                </button>
 
-            {isStreaming ? (
-              <button
-                type="button"
-                onClick={handleStop}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-rose-500/80 px-4 py-1.5 text-xs font-semibold text-white transition hover:bg-rose-500"
-              >
-                <Square className="h-3.5 w-3.5" />
-                Stop
-              </button>
-            ) : (
-              <button
-                type="submit"
-                disabled={!input.trim()}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-sky-400 px-4 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-sky-300 disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                <Send className="h-3.5 w-3.5" />
-                Ask
-              </button>
-            )}
-          </div>
+                {isStreaming ? (
+                  <button
+                    type="button"
+                    onClick={handleStop}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-rose-500/80 px-4 py-1.5 text-xs font-semibold text-white transition hover:bg-rose-500"
+                  >
+                    <Square className="h-3.5 w-3.5" />
+                    Stop
+                  </button>
+                ) : (
+                  <button
+                    type="submit"
+                    disabled={!input.trim()}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-sky-400 px-4 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-sky-300 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                    Ask
+                  </button>
+                )}
+              </div>
+            </div>
+          </form>
         </div>
-      </form>
+
+        <div
+          className={`${
+            mobilePanel === "news" ? "block" : "hidden"
+          } min-h-0 overflow-hidden xl:block`}
+        >
+          <WatchlistNewsPanel
+            articles={newsArticles}
+            loading={newsLoading}
+            selectedTicker={selectedNewsTicker}
+            onClearFilter={() => setSelectedNewsTicker(null)}
+            onRefresh={() => refreshNewsForTickers(watchlist.map((i) => i.ticker))}
+            onAskAboutNews={handleAskAboutNews}
+          />
+        </div>
+      </div>
     </div>
   );
 }

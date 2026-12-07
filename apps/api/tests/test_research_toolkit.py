@@ -46,6 +46,15 @@ class FakeMarketDataProvider:
             ],
         }
 
+    def search_market_quotes(self, query: str, limit: int = 8) -> list[dict]:
+        return []
+
+    def fetch_quote_brief(self, ticker: str) -> dict:
+        return {"ticker": ticker.upper(), "name": f"{ticker.upper()} Corp", "currency": "USD", "price": 299.0, "previous_close": 290.0}
+
+    def fetch_ticker_news(self, ticker: str, limit: int = 6) -> list[dict]:
+        return []
+
 
 @pytest.mark.asyncio
 async def test_quick_metrics_computes_sma50_sma200_rsi_and_trend():
@@ -115,3 +124,167 @@ async def test_sec_filings_builds_edgar_document_links_and_excerpts():
         == "https://www.sec.gov/Archives/edgar/data/1045810/000104581026000012/nvda-20260125.htm"
     )
     assert "Blackwell" in sec.filings[0].excerpt
+
+
+@pytest.mark.asyncio
+async def test_stock_search_watchlist_quotes_and_important_first_news():
+    class RichMarketProvider(FakeMarketDataProvider):
+        def search_market_quotes(self, query: str, limit: int = 8) -> list[dict]:
+            return [
+                {
+                    "symbol": "MU",
+                    "shortname": "Micron Technology, Inc.",
+                    "exchDisp": "NASDAQ",
+                    "quoteType": "EQUITY",
+                    "sector": "Technology",
+                },
+                {
+                    "symbol": "SMU00=F",
+                    "shortname": "Micron Future",
+                    "exchDisp": "CME",
+                    "quoteType": "FUTURE",
+                },
+            ]
+
+        def fetch_quote_brief(self, ticker: str) -> dict:
+            if ticker.upper() == "FAIL":
+                raise RuntimeError("Upstream timeout")
+            return {
+                "ticker": ticker.upper(),
+                "name": "Micron Technology, Inc.",
+                "currency": "USD",
+                "price": 120.0,
+                "previous_close": 100.0,
+            }
+
+        def fetch_ticker_news(self, ticker: str, limit: int = 6) -> list[dict]:
+            t = ticker.upper()
+            if t == "MU":
+                return [
+                    {
+                        "id": "n-general-newer",
+                        "content": {
+                            "title": "Why Tech Investors Are Watching Memory Stocks This Week",
+                            "summary": "General market commentary.",
+                            "pubDate": "2026-12-07T14:00:00Z",
+                            "provider": {"displayName": "MarketWatch"},
+                            "clickThroughUrl": {"url": "https://example.com/general-newer"},
+                        },
+                    },
+                    {
+                        "id": "n-important-rating",
+                        "content": {
+                            "title": "Bernstein Downgrades Micron After Rally, Cuts Rating",
+                            "summary": "Analyst sees lower margin expansion.",
+                            "pubDate": "2026-12-07T09:00:00Z",
+                            "provider": {"displayName": "Stocktwits"},
+                            "clickThroughUrl": {"url": "https://example.com/rating-cut"},
+                        },
+                    },
+                    {
+                        "id": "n-shared",
+                        "content": {
+                            "title": "NVDA and MU Beat Q3 Earnings Guidance",
+                            "summary": "Strong AI HBM revenue growth.",
+                            "pubDate": "2026-12-07T12:00:00Z",
+                            "provider": {"displayName": "Reuters"},
+                            "clickThroughUrl": {"url": "https://example.com/shared"},
+                        },
+                    },
+                ]
+            if t == "NVDA":
+                return [
+                    {
+                        "id": "n-shared-dup",
+                        "content": {
+                            "title": "NVDA and MU Beat Q3 Earnings Guidance",
+                            "summary": "Strong AI HBM revenue growth.",
+                            "pubDate": "2026-12-07T12:00:00Z",
+                            "provider": {"displayName": "Reuters"},
+                            "clickThroughUrl": {"url": "https://example.com/shared"},
+                        },
+                    }
+                ]
+            return []
+
+    toolkit = ResearchToolkit(data_provider=RichMarketProvider())
+
+    search_results = await toolkit.search_stocks("Micron")
+    assert [r["symbol"] for r in search_results] == ["MU"]
+    assert search_results[0]["exchange"] == "NASDAQ"
+
+    quotes = await toolkit.get_watchlist_quotes(
+        [
+            {"ticker": "MU", "name": "Micron", "exchange": "NASDAQ", "isin": ""},
+            {"ticker": "FAIL", "name": "Broken", "exchange": "", "isin": ""},
+        ]
+    )
+    assert quotes[0]["price"] == 120.0
+    assert quotes[0]["change_pct"] == 20.0
+    assert quotes[1]["price"] is None
+
+    news = await toolkit.get_watchlist_news(["MU", "NVDA"])
+    # Deduplicated: shared Reuters article appears once and carries both tickers
+    assert len(news) == 3
+    # Important catalyst news strictly comes BEFORE newer general news
+    assert [n["importance"] for n in news] == ["important", "important", "general"]
+    assert news[0]["url"] == "https://example.com/shared"
+    assert set(news[0]["tickers"]) == {"MU", "NVDA"}
+    assert news[1]["category_tag"] == "Analyst Rating"
+    assert news[2]["title"].startswith("Why Tech Investors")
+
+
+@pytest.mark.asyncio
+async def test_eur_usd_rate_is_cached_and_safe():
+    class CountingFxProvider(FakeMarketDataProvider):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def fetch_eur_usd_rate(self) -> float:
+            self.calls += 1
+            return 1.11 if self.calls == 1 else 0.0
+
+    provider = CountingFxProvider()
+    toolkit = ResearchToolkit(data_provider=provider)
+    r1 = await toolkit.get_eur_usd_rate()
+    r2 = await toolkit.get_eur_usd_rate()
+    assert r1 == 1.11
+    assert r2 == 1.11
+    assert provider.calls == 1
+
+    # Invalid/non-positive rate falls back safely to 1.085
+    class BrokenFxProvider(FakeMarketDataProvider):
+        def fetch_eur_usd_rate(self) -> float:
+            return -2.0
+
+    broken_toolkit = ResearchToolkit(data_provider=BrokenFxProvider())
+    assert await broken_toolkit.get_eur_usd_rate() == 1.085
+
+
+@pytest.mark.asyncio
+async def test_live_premarket_change_and_exchange_priority():
+    class LivePrefProvider(FakeMarketDataProvider):
+        def search_market_quotes(self, query: str, limit: int = 8) -> list[dict]:
+            return [
+                {"symbol": "QBTS.SW", "shortname": "D-Wave CH", "exchDisp": "Swiss", "exchange": "EBS", "quoteType": "EQUITY"},
+                {"symbol": "QBTS", "shortname": "D-Wave Quantum Inc.", "exchDisp": "NASDAQ", "exchange": "NMS", "quoteType": "EQUITY"},
+            ]
+
+        def fetch_quote_brief(self, ticker: str) -> dict:
+            return {
+                "ticker": "NVDA",
+                "name": "NVIDIA Corporation",
+                "exchange": "NMS",
+                "currency": "USD",
+                "price": 131.15,
+                "previous_close": 138.81,
+                "change_pct": -5.52,
+            }
+
+    toolkit = ResearchToolkit(data_provider=LivePrefProvider())
+    ranked = await toolkit.search_stocks("D-WAVE QUANTUM")
+    assert ranked[0]["symbol"] == "QBTS"
+
+    quotes = await toolkit.get_watchlist_quotes([{"ticker": "NVDA", "name": "NVIDIA"}])
+    assert quotes[0]["price"] == 131.15
+    assert quotes[0]["change_pct"] == -5.52

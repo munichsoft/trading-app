@@ -274,7 +274,12 @@ def _base_research_tool_specs(include_deep_debate: bool) -> list[dict[str, Any]]
     return specs
 
 
-def _build_system_instruction(broker_connected: bool, deep_debate: bool) -> str:
+def _build_system_instruction(
+    broker_connected: bool,
+    deep_debate: bool,
+    preferred_currency: Literal["USD", "EUR"] = "USD",
+    eur_usd_rate: float | None = None,
+) -> str:
     broker_note = (
         "The user HAS connected their Scalable Capital account via MCP. "
         "Use `sc_*` tools for personal portfolio holdings, cash, transactions, live EUR quotes, news, watchlists, and price alerts. "
@@ -290,13 +295,18 @@ def _build_system_instruction(broker_connected: bool, deep_debate: bool) -> str:
         if deep_debate
         else "Deep Debate mode is OFF. Do not attempt to invoke multi-agent debate; use `get_quick_metrics` and `compare_stocks` instead."
     )
+    fx_hint = f" (use live FX rate 1 EUR = {eur_usd_rate:.4f} USD)" if eur_usd_rate else ""
+    currency_note = (
+        f"Preferred display currency: {preferred_currency}. "
+        f"Present prices, targets, and valuations in {preferred_currency} first{fx_hint} alongside native quote currency where helpful."
+    )
     return (
         "You are Trading GPT, an institutional-grade investment research and Scalable Capital portfolio assistant.\n"
         "SAFETY POLICY (STRICT):\n"
         "- NEVER execute or suggest automated buy/sell order submission, trades, or money transfers.\n"
         "- Price alert and watchlist management via `sc_*` tools are permitted when requested by the user.\n"
         "- The web UI automatically renders rich visual tables and cards for tool outputs (`get_quick_metrics`, `compare_stocks`, `get_sec_filings`, `evaluate_watchlist`, `sc_*`). Focus your text reply on concise **Key Takeaways**, valuation edge, technical momentum, risks, and exact currencies (EUR/USD) without duplicating a giant raw table unless asked.\n\n"
-        f"{broker_note}\n{debate_note}"
+        f"{currency_note}\n{broker_note}\n{debate_note}"
     )
 
 
@@ -750,6 +760,7 @@ class ChatOrchestrator:
         deep_debate: bool = False,
         session_key: str = "anonymous",
         client_ip: str = "unknown",
+        preferred_currency: Literal["USD", "EUR"] = "USD",
     ) -> AsyncIterator[dict[str, Any]]:
         limit_keys = [session_key, f"ip:{client_ip}"]
         rate_err = self._rate_limiter.check_chat(limit_keys)
@@ -785,9 +796,14 @@ class ChatOrchestrator:
             ConversationTurnItem(kind="message", role=m.role, text=m.content)
             for m in messages[-12:]
         ]
+        eur_usd_rate = (
+            await self._toolkit.get_eur_usd_rate() if preferred_currency == "EUR" else None
+        )
         system_instruction = _build_system_instruction(
             broker_connected=bool(mcp_tools),
             deep_debate=deep_debate,
+            preferred_currency=preferred_currency,
+            eur_usd_rate=eur_usd_rate,
         )
 
         final_text = ""

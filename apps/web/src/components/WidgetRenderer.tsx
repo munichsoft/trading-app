@@ -4,8 +4,16 @@ import type { ReactNode } from "react";
 import { Briefcase, ExternalLink, ShieldCheck, TrendingUp } from "lucide-react";
 
 import { MarkdownContent } from "@/components/MarkdownContent";
-import { computeUpsidePct, formatNum, rsiBadgeTone, type RsiTone } from "@/lib/formatters";
-import type { StockMetrics, TrendCode, WidgetPayload } from "@/lib/types";
+import {
+  computeUpsidePct,
+  convertCurrencyAmount,
+  DEFAULT_EUR_USD_RATE,
+  formatMoney,
+  formatNum,
+  rsiBadgeTone,
+  type RsiTone,
+} from "@/lib/formatters";
+import type { DisplayCurrency, StockMetrics, TrendCode, WidgetPayload } from "@/lib/types";
 
 const TREND_BADGE_MAP: Record<TrendCode, string> = {
   strong_bullish: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
@@ -35,8 +43,17 @@ function signalBadgeClass(signal: string): string {
   return "border-amber-500/40 bg-amber-500/15 text-amber-300";
 }
 
-function MetricsCard({ m }: { m: StockMetrics }): ReactNode {
-  const ccy = `${m.currency} `;
+function MetricsCard({
+  m,
+  displayCurrency,
+  eurUsdRate,
+  ratesPerEur,
+}: {
+  m: StockMetrics;
+  displayCurrency: DisplayCurrency;
+  eurUsdRate: number;
+  ratesPerEur?: Readonly<Record<string, number>>;
+}): ReactNode {
   const upside = computeUpsidePct(m.price, m.target_mean);
   const rsiTone = rsiBadgeTone(m.rsi_14);
 
@@ -66,8 +83,7 @@ function MetricsCard({ m }: { m: StockMetrics }): ReactNode {
         <div className="rounded-xl border border-white/5 bg-white/[0.04] p-2.5">
           <div className="text-[11px] uppercase tracking-wider text-slate-400">Price</div>
           <div className="mt-1 text-sm font-semibold text-white">
-            {ccy}
-            {m.price.toFixed(2)}
+            {formatMoney(m.price, m.currency, displayCurrency, eurUsdRate, ratesPerEur)}
           </div>
         </div>
         <div className="rounded-xl border border-white/5 bg-white/[0.04] p-2.5">
@@ -90,7 +106,9 @@ function MetricsCard({ m }: { m: StockMetrics }): ReactNode {
         <div className="rounded-xl border border-white/5 bg-white/[0.04] p-2.5">
           <div className="text-[11px] uppercase tracking-wider text-slate-400">Wall St Target</div>
           <div className="mt-1 flex items-baseline gap-1.5 text-sm font-semibold text-teal-300">
-            <span>{formatNum(m.target_mean, ccy)}</span>
+            <span>
+              {formatMoney(m.target_mean, m.currency, displayCurrency, eurUsdRate, ratesPerEur)}
+            </span>
             {upside !== null ? (
               <span className={`text-[11px] ${upside >= 0 ? "text-emerald-300" : "text-rose-300"}`}>
                 ({upside >= 0 ? "+" : ""}
@@ -101,29 +119,54 @@ function MetricsCard({ m }: { m: StockMetrics }): ReactNode {
         </div>
         <div className="rounded-xl border border-white/5 bg-white/[0.04] p-2.5">
           <div className="text-[11px] uppercase tracking-wider text-slate-400">50-Day SMA</div>
-          <div className="mt-1 text-sm font-medium text-slate-200">{formatNum(m.sma_50, ccy)}</div>
+          <div className="mt-1 text-sm font-medium text-slate-200">
+            {formatMoney(m.sma_50, m.currency, displayCurrency, eurUsdRate, ratesPerEur)}
+          </div>
         </div>
         <div className="rounded-xl border border-white/5 bg-white/[0.04] p-2.5">
           <div className="text-[11px] uppercase tracking-wider text-slate-400">200-Day SMA</div>
-          <div className="mt-1 text-sm font-medium text-slate-200">{formatNum(m.sma_200, ccy)}</div>
+          <div className="mt-1 text-sm font-medium text-slate-200">
+            {formatMoney(m.sma_200, m.currency, displayCurrency, eurUsdRate, ratesPerEur)}
+          </div>
         </div>
         <div className="rounded-xl border border-white/5 bg-white/[0.04] p-2.5">
           <div className="text-[11px] uppercase tracking-wider text-slate-400">52W Low</div>
-          <div className="mt-1 text-sm font-medium text-slate-200">{formatNum(m.low_52w, ccy)}</div>
+          <div className="mt-1 text-sm font-medium text-slate-200">
+            {formatMoney(m.low_52w, m.currency, displayCurrency, eurUsdRate, ratesPerEur)}
+          </div>
         </div>
         <div className="rounded-xl border border-white/5 bg-white/[0.04] p-2.5">
           <div className="text-[11px] uppercase tracking-wider text-slate-400">52W High</div>
-          <div className="mt-1 text-sm font-medium text-slate-200">{formatNum(m.high_52w, ccy)}</div>
+          <div className="mt-1 text-sm font-medium text-slate-200">
+            {formatMoney(m.high_52w, m.currency, displayCurrency, eurUsdRate, ratesPerEur)}
+          </div>
         </div>
       </div>
     </div>
   );
 }
 
-export function WidgetRenderer({ widget }: { widget: WidgetPayload }): ReactNode {
+export function WidgetRenderer({
+  widget,
+  displayCurrency = "USD",
+  eurUsdRate = DEFAULT_EUR_USD_RATE,
+  ratesPerEur,
+}: {
+  widget: WidgetPayload;
+  displayCurrency?: DisplayCurrency;
+  eurUsdRate?: number;
+  ratesPerEur?: Readonly<Record<string, number>>;
+}): ReactNode {
   switch (widget.kind) {
     case "stock_metrics":
-      return <MetricsCard m={widget.metrics} />;
+      return (
+        <MetricsCard
+          m={widget.metrics}
+          displayCurrency={displayCurrency}
+          eurUsdRate={eurUsdRate}
+          ratesPerEur={ratesPerEur}
+        />
+      );
 
     case "comparison_table":
       return (
@@ -147,7 +190,6 @@ export function WidgetRenderer({ widget }: { widget: WidgetPayload }): ReactNode
             </thead>
             <tbody>
               {widget.items.map((item) => {
-                const ccy = `${item.currency} `;
                 const upside = computeUpsidePct(item.price, item.target_mean);
                 const rsiTone = rsiBadgeTone(item.rsi_14);
                 return (
@@ -160,8 +202,7 @@ export function WidgetRenderer({ widget }: { widget: WidgetPayload }): ReactNode
                       <div className="text-[11px] font-normal text-slate-400">{item.name}</div>
                     </td>
                     <td className="py-2.5 pr-3">
-                      {ccy}
-                      {item.price.toFixed(2)}
+                      {formatMoney(item.price, item.currency, displayCurrency, eurUsdRate, ratesPerEur)}
                     </td>
                     <td className="py-2.5 pr-3">{formatNum(item.pe_forward, "", "x")}</td>
                     <td className="py-2.5 pr-3">{formatNum(item.peg)}</td>
@@ -169,10 +210,24 @@ export function WidgetRenderer({ widget }: { widget: WidgetPayload }): ReactNode
                       {formatNum(item.rsi_14)}
                     </td>
                     <td className="py-2.5 pr-3">
-                      {formatNum(item.sma_50, ccy)} / {formatNum(item.sma_200, ccy)}
+                      {formatMoney(item.sma_50, item.currency, displayCurrency, eurUsdRate, ratesPerEur)}{" "}
+                      /{" "}
+                      {formatMoney(
+                        item.sma_200,
+                        item.currency,
+                        displayCurrency,
+                        eurUsdRate,
+                        ratesPerEur,
+                      )}
                     </td>
                     <td className="py-2.5 pr-3 text-teal-300">
-                      {formatNum(item.target_mean, ccy)}
+                      {formatMoney(
+                        item.target_mean,
+                        item.currency,
+                        displayCurrency,
+                        eurUsdRate,
+                        ratesPerEur,
+                      )}
                       {upside !== null ? (
                         <span
                           className={`ml-1 text-[10px] ${
@@ -252,26 +307,59 @@ export function WidgetRenderer({ widget }: { widget: WidgetPayload }): ReactNode
             <thead>
               <tr className="border-b border-white/10 text-slate-400">
                 <th className="py-2 pr-3">Ticker</th>
-                <th className="py-2 pr-3">Live USD / EUR</th>
-                <th className="py-2 pr-3">Entry Zone (USD)</th>
+                <th className="py-2 pr-3">Live ({displayCurrency})</th>
+                <th className="py-2 pr-3">Entry Zone ({displayCurrency})</th>
                 <th className="py-2 pr-3">Distance</th>
                 <th className="py-2">Status</th>
               </tr>
             </thead>
             <tbody>
-              {widget.items.map((w) => (
-                <tr key={w.ticker} className="border-b border-white/5 text-slate-200">
-                  <td className="py-2 pr-3 font-semibold text-white">{w.ticker}</td>
-                  <td className="py-2 pr-3">
-                    USD {w.price_usd.toFixed(2)} / EUR {w.price_eur.toFixed(2)}
-                  </td>
-                  <td className="py-2 pr-3">
-                    USD {w.entry_low_usd.toFixed(2)} – {w.entry_high_usd.toFixed(2)}
-                  </td>
-                  <td className="py-2 pr-3">{w.distance_pct.toFixed(2)}%</td>
-                  <td className="py-2 font-medium text-sky-300">{w.status}</td>
-                </tr>
-              ))}
+              {widget.items.map((w) => {
+                const livePrimary = convertCurrencyAmount(
+                  w.price_usd,
+                  "USD",
+                  displayCurrency,
+                  eurUsdRate,
+                  ratesPerEur,
+                );
+                const otherCurrency: DisplayCurrency = displayCurrency === "EUR" ? "USD" : "EUR";
+                const liveSecondary = convertCurrencyAmount(
+                  w.price_usd,
+                  "USD",
+                  otherCurrency,
+                  eurUsdRate,
+                  ratesPerEur,
+                );
+                const lowConverted = convertCurrencyAmount(
+                  w.entry_low_usd,
+                  "USD",
+                  displayCurrency,
+                  eurUsdRate,
+                  ratesPerEur,
+                );
+                const highConverted = convertCurrencyAmount(
+                  w.entry_high_usd,
+                  "USD",
+                  displayCurrency,
+                  eurUsdRate,
+                  ratesPerEur,
+                );
+                return (
+                  <tr key={w.ticker} className="border-b border-white/5 text-slate-200">
+                    <td className="py-2 pr-3 font-semibold text-white">{w.ticker}</td>
+                    <td className="py-2 pr-3">
+                      {livePrimary.currency} {livePrimary.amount.toFixed(2)} ({liveSecondary.currency}{" "}
+                      {liveSecondary.amount.toFixed(2)})
+                    </td>
+                    <td className="py-2 pr-3">
+                      {lowConverted.currency} {lowConverted.amount.toFixed(2)} –{" "}
+                      {highConverted.amount.toFixed(2)}
+                    </td>
+                    <td className="py-2 pr-3">{w.distance_pct.toFixed(2)}%</td>
+                    <td className="py-2 font-medium text-sky-300">{w.status}</td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>
@@ -279,7 +367,6 @@ export function WidgetRenderer({ widget }: { widget: WidgetPayload }): ReactNode
 
     case "portfolio_summary": {
       const s = widget.summary;
-      const ccy = `${s.currency} `;
       return (
         <div className="rounded-2xl border border-teal-400/25 bg-slate-900/80 p-4 shadow-lg backdrop-blur-md">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
@@ -289,9 +376,22 @@ export function WidgetRenderer({ widget }: { widget: WidgetPayload }): ReactNode
             </div>
             {s.total_valuation > 0 ? (
               <span className="text-xs font-semibold tabular-nums text-teal-300">
-                Total: {ccy}
-                {s.total_valuation.toFixed(2)} • Cash: {ccy}
-                {s.cash_balance.toFixed(2)}
+                Total:{" "}
+                {formatMoney(
+                  s.total_valuation,
+                  s.currency,
+                  displayCurrency,
+                  eurUsdRate,
+                  ratesPerEur,
+                )}{" "}
+                • Cash:{" "}
+                {formatMoney(
+                  s.cash_balance,
+                  s.currency,
+                  displayCurrency,
+                  eurUsdRate,
+                  ratesPerEur,
+                )}
               </span>
             ) : null}
           </div>
@@ -312,48 +412,72 @@ export function WidgetRenderer({ widget }: { widget: WidgetPayload }): ReactNode
                   </tr>
                 </thead>
                 <tbody>
-                  {s.holdings.map((h, idx) => (
-                    <tr
-                      key={`${h.isin}-${h.name}-${idx}`}
-                      className="border-b border-white/5 text-slate-200"
-                    >
-                      <td className="py-2 pr-3 font-semibold text-white">
-                        {h.name}
-                        <div className="text-[11px] font-normal text-slate-400">{h.isin}</div>
-                      </td>
-                      <td className="py-2 pr-3">{h.quantity.toFixed(2)}</td>
-                      <td className="py-2 pr-3">
-                        {ccy}
-                        {h.fifo_price.toFixed(2)}
-                      </td>
-                      <td className="py-2 pr-3">
-                        {ccy}
-                        {h.current_quote.toFixed(2)}
-                      </td>
-                      <td
-                        className={`py-2 pr-3 font-medium ${
-                          h.unrealized_pnl >= 0 ? "text-emerald-300" : "text-rose-300"
-                        }`}
+                  {s.holdings.map((h, idx) => {
+                    const convertedPnl = convertCurrencyAmount(
+                      h.unrealized_pnl,
+                      s.currency,
+                      displayCurrency,
+                      eurUsdRate,
+                      ratesPerEur,
+                    );
+                    return (
+                      <tr
+                        key={`${h.isin}-${h.name}-${idx}`}
+                        className="border-b border-white/5 text-slate-200"
                       >
-                        {h.unrealized_pnl >= 0 ? "+" : ""}
-                        {ccy}
-                        {h.unrealized_pnl.toFixed(2)} ({h.return_pct >= 0 ? "+" : ""}
-                        {h.return_pct.toFixed(2)}%)
-                      </td>
-                      <td className="py-2">
-                        {h.reached_5pct ? (
-                          <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[11px] text-emerald-300">
-                            Target Hit
-                          </span>
-                        ) : (
-                          <span className="rounded-full border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[11px] text-sky-300">
-                            {ccy}
-                            {h.target_5pct_price.toFixed(2)}
-                          </span>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
+                        <td className="py-2 pr-3 font-semibold text-white">
+                          {h.name}
+                          <div className="text-[11px] font-normal text-slate-400">{h.isin}</div>
+                        </td>
+                        <td className="py-2 pr-3">{h.quantity.toFixed(2)}</td>
+                        <td className="py-2 pr-3">
+                          {formatMoney(
+                            h.fifo_price,
+                            s.currency,
+                            displayCurrency,
+                            eurUsdRate,
+                            ratesPerEur,
+                          )}
+                        </td>
+                        <td className="py-2 pr-3">
+                          {formatMoney(
+                            h.current_quote,
+                            s.currency,
+                            displayCurrency,
+                            eurUsdRate,
+                            ratesPerEur,
+                          )}
+                        </td>
+                        <td
+                          className={`py-2 pr-3 font-medium ${
+                            h.unrealized_pnl >= 0 ? "text-emerald-300" : "text-rose-300"
+                          }`}
+                        >
+                          {convertedPnl.amount >= 0 ? "+" : "-"}
+                          {convertedPnl.currency} {Math.abs(convertedPnl.amount).toFixed(2)} (
+                          {h.return_pct >= 0 ? "+" : ""}
+                          {h.return_pct.toFixed(2)}%)
+                        </td>
+                        <td className="py-2">
+                          {h.reached_5pct ? (
+                            <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[11px] text-emerald-300">
+                              Target Hit
+                            </span>
+                          ) : (
+                            <span className="rounded-full border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[11px] text-sky-300">
+                              {formatMoney(
+                                h.target_5pct_price,
+                                s.currency,
+                                displayCurrency,
+                                eurUsdRate,
+                                ratesPerEur,
+                              )}
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

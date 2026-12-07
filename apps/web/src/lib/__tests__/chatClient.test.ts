@@ -143,3 +143,97 @@ describe("logoutScalable", () => {
     expect(badRes.ok).toBe(false);
   });
 });
+
+describe("watchlist, search, and news client helpers", () => {
+  it("parses searchStocks, addWatchlistTicker, and fetchWatchlistNews payloads strictly", async () => {
+    const { addWatchlistTicker, fetchFxRate, fetchWatchlistNews, searchStocks } = await import(
+      "../chatClient"
+    );
+
+    const searchFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          items: [
+            { symbol: "MU", name: "Micron Technology, Inc.", exchange: "NASDAQ", quote_type: "EQUITY", sector: "Tech" },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    const sRes = await searchStocks("Micron", searchFetch);
+    expect(sRes.ok).toBe(true);
+    if (sRes.ok) {
+      expect(sRes.data[0]?.symbol).toBe("MU");
+    }
+
+    const addFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          item: { ticker: "MU", name: "Micron", exchange: "NASDAQ", isin: "US5951121038", currency: "USD", price: 120, change_pct: 2.5 },
+          scalable_synced: true,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    const aRes = await addWatchlistTicker({ ticker: "MU", name: "Micron" }, addFetch);
+    expect(aRes.ok).toBe(true);
+    if (aRes.ok) {
+      expect(aRes.data.scalable_synced).toBe(true);
+      expect(aRes.data.item.price).toBe(120);
+    }
+
+    const newsFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          items: [
+            {
+              id: "n1",
+              tickers: ["MU"],
+              title: "MU Beats Earnings",
+              summary: "Guidance up.",
+              publisher: "Reuters",
+              published_at: "2026-12-07T10:00:00Z",
+              url: "https://example.com/n1",
+              importance: "important",
+              category_tag: "Earnings",
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    const nRes = await fetchWatchlistNews(["MU"], newsFetch);
+    expect(nRes.ok).toBe(true);
+    if (nRes.ok) {
+      expect(nRes.data[0]?.importance).toBe("important");
+    }
+
+    let seenBody = "";
+    const fxFetch: typeof fetch = async () =>
+      new Response(JSON.stringify({ eur_usd: 1.092 }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    const fxRes = await fetchFxRate(fxFetch);
+    expect(fxRes.ok).toBe(true);
+    if (fxRes.ok) {
+      expect(fxRes.data.eur_usd).toBe(1.092);
+    }
+
+    const currencyChatFetch: typeof fetch = async (_url, init) => {
+      seenBody = typeof init?.body === "string" ? init.body : "";
+      return new Response('data: {"type":"done"}\n\n', {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    };
+    const events: string[] = [];
+    for await (const ev of streamChatTurn({
+      messages: [{ role: "user", content: "Hi" }],
+      deepDebate: false,
+      preferredCurrency: "EUR",
+      fetchImpl: currencyChatFetch,
+    })) {
+      events.push(ev.type);
+    }
+    expect(events).toEqual(["done"]);
+    expect(seenBody).toContain('"preferred_currency":"EUR"');
+  });
+});

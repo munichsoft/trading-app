@@ -64,3 +64,31 @@ def test_pending_auth_state_is_single_use_and_expires(tmp_path):
     )
     store.save_pending_auth(expired)
     assert store.consume_pending_auth("st_old", max_age_seconds=600) is None
+
+
+def test_watchlist_persistence_seeds_starter_once_and_isolates_owners(tmp_path):
+    store = SessionStore(secret_key="test-secret-watchlist", db_path=tmp_path / "wl.db")
+    cookie_a = store.issue_visitor_cookie()
+    cookie_b = store.issue_visitor_cookie()
+    owner_a = store.resolve_visitor_id(cookie_a)
+    owner_b = store.resolve_visitor_id(cookie_b)
+
+    assert owner_a is not None
+    assert owner_b is not None
+    assert owner_a != owner_b
+    assert store.resolve_visitor_id(cookie_a + "tamper") is None
+
+    seeded_a = store.list_watchlist(owner_a, seed_if_new=True)
+    assert [item.ticker for item in seeded_a] == ["NVDA", "AVGO", "GOOGL", "MU"]
+
+    # Removing a starter ticker must NOT cause re-seeding on next list call
+    assert store.remove_watchlist_item(owner_a, "nvda") is True
+    assert store.remove_watchlist_item(owner_a, "UNKNOWN") is False
+    after_remove_a = store.list_watchlist(owner_a, seed_if_new=True)
+    assert [item.ticker for item in after_remove_a] == ["AVGO", "GOOGL", "MU"]
+
+    # Owner B still receives starter tickers independently, and adding for A doesn't leak to B
+    store.add_watchlist_item(owner_a, "asml", name="ASML Holding", exchange="NASDAQ", isin="NL0010273215")
+    assert "ASML" in [i.ticker for i in store.list_watchlist(owner_a, seed_if_new=True)]
+    seeded_b = store.list_watchlist(owner_b, seed_if_new=True)
+    assert [item.ticker for item in seeded_b] == ["NVDA", "AVGO", "GOOGL", "MU"]

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import secrets
 import time
@@ -11,7 +10,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
@@ -22,12 +21,6 @@ from trading_gpt.agent.orchestrator import (
     CooldownRateLimiter,
     GeminiLlmBackend,
     LlmBackend,
-    apply_quote_to_holding,
-    build_portfolio_summary,
-    extract_list_items,
-    extract_quote_price,
-    merge_portfolio_summaries,
-    pick_str,
 )
 from trading_gpt.auth.scalable_oauth import (
     OAuthError,
@@ -38,15 +31,21 @@ from trading_gpt.auth.scalable_oauth import (
 from trading_gpt.auth.session_store import PendingAuthState, SessionStore
 from trading_gpt.broker.mcp_adapter import (
     McpBackend,
-    McpToolSpec,
     NullBrokerPort,
     ScalableMcpAdapter,
 )
-from trading_gpt.broker.port import BrokerError, BrokerPort, BrokerSuccess
+from trading_gpt.broker.port import BrokerPort
+from trading_gpt.broker.watchlist_sync import (
+    fetch_aggregated_portfolio,
+    import_scalable_holdings_to_watchlist,
+    sync_watchlist_add,
+    sync_watchlist_remove,
+)
 from trading_gpt.config import REPO_ROOT, Settings, get_settings
 from trading_gpt.tools.research import ResearchToolkit
 
 SESSION_COOKIE_NAME = "tg_session"
+VISITOR_COOKIE_NAME = "tg_visitor"
 
 
 class ChatMessageIn(BaseModel):
@@ -57,6 +56,14 @@ class ChatMessageIn(BaseModel):
 class ChatRequest(BaseModel):
     messages: list[ChatMessageIn] = Field(min_length=1, max_length=30)
     deep_debate: bool = False
+    preferred_currency: Literal["USD", "EUR"] = "USD"
+
+
+class WatchlistAddRequest(BaseModel):
+    ticker: str = Field(min_length=1, max_length=24)
+    name: str = Field(default="", max_length=120)
+    exchange: str = Field(default="", max_length=40)
+    isin: str = Field(default="", max_length=24)
 
 
 def _extract_client_ip(request: Request) -> str:
@@ -69,54 +76,6 @@ def _extract_client_ip(request: Request) -> str:
     if real_ip:
         return real_ip
     return request.client.host if request.client else "unknown"
-
-
-def _extract_portfolio_ids(raw: Any) -> list[str]:
-    """Extract accessible portfolio IDs from Scalable MCP list_accessible_portfolios payloads."""
-    items = extract_list_items(raw, "portfolios", "items", "accounts", "results", "data")
-    ids: list[str] = []
-    for item in items:
-        if isinstance(item, str) and item.strip():
-            ids.append(item.strip())
-        else:
-            pid = pick_str(item, "id", "portfolio_id", "portfolioId", "accountId", "account_id")
-            if pid:
-                ids.append(pid)
-    return ids
-
-
-def _schema_matching_key(tool_spec: McpToolSpec | None, *candidates: str) -> str | None:
-    """Return the first candidate parameter name declared in an MCP tool input schema."""
-    schema = tool_spec.input_schema if tool_spec and isinstance(tool_spec.input_schema, dict) else {}
-    props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
-    for key in candidates:
-        if key in props:
-            return key
-    return None
-
-
-def _candidate_portfolio_args(tool_spec: McpToolSpec | None, portfolio_id: str | None) -> list[dict[str, Any]]:
-    """Return ordered candidate query argument dicts matching the tool schema parameter name."""
-    if not portfolio_id:
-        return [{}]
-    matched = _schema_matching_key(tool_spec, "portfolio_id", "portfolioId", "id", "account_id", "accountId")
-    if matched:
-        return [{matched: portfolio_id}, {}]
-    return [{"portfolio_id": portfolio_id}, {"portfolioId": portfolio_id}, {}]
-
-
-def _candidate_quote_args(
-    tool_spec: McpToolSpec | None,
-    isin: str,
-    portfolio_id: str | None,
-) -> list[dict[str, Any]]:
-    """Return ordered quote argument candidates pairing ISIN with schema-declared portfolio key."""
-    isin_key = _schema_matching_key(tool_spec, "isin", "security_id", "securityId", "id") or "isin"
-    base_args: dict[str, Any] = {isin_key: isin}
-    portfolio_key = _schema_matching_key(tool_spec, "portfolio_id", "portfolioId", "account_id", "accountId")
-    if portfolio_id and portfolio_key:
-        return [{**base_args, portfolio_key: portfolio_id}, base_args]
-    return [base_args]
 
 
 def create_app(
@@ -301,95 +260,155 @@ def create_app(
         resp.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
         return resp
 
+    def _resolve_watchlist_owner(request: Request) -> tuple[str, str | None]:
+        existing_cookie = request.cookies.get(VISITOR_COOKIE_NAME)
+        owner_id = store.resolve_visitor_id(existing_cookie)
+        if owner_id is not None:
+            return owner_id, None
+        new_cookie = store.issue_visitor_cookie()
+        resolved = store.resolve_visitor_id(new_cookie) or "default"
+        return resolved, new_cookie
+
+    def _json_with_visitor(payload: dict[str, Any], new_cookie: str | None) -> JSONResponse:
+        resp = JSONResponse(payload)
+        if new_cookie:
+            resp.set_cookie(
+                key=VISITOR_COOKIE_NAME,
+                value=new_cookie,
+                httponly=True,
+                samesite="lax",
+                secure=cookie_secure,
+                path="/",
+                max_age=365 * 24 * 3600,
+            )
+        return resp
+
     @app.get("/api/portfolio")
     async def portfolio_overview(request: Request) -> dict[str, Any]:
         _cookie, broker = await _resolve_request_broker(request)
         if isinstance(broker, NullBrokerPort):
             raise HTTPException(status_code=401, detail="Connect your Scalable Capital account first.")
 
-        tools = await broker.list_allowed_tools()
-        tool_map = {t.name: t for t in tools}
-        errors: list[BrokerError] = []
-        success_count = 0
-
-        async def _call_first(candidates: list[str], portfolio_id: str | None = None) -> dict[str, Any]:
-            nonlocal success_count
-            for cand in candidates:
-                if cand not in tool_map:
-                    continue
-                for args in _candidate_portfolio_args(tool_map[cand], portfolio_id):
-                    res = await broker.call_tool(cand, args)
-                    if isinstance(res, BrokerSuccess):
-                        success_count += 1
-                        if isinstance(res.data, dict):
-                            return res.data
-                        return {"result": res.data}
-                    if isinstance(res, BrokerError):
-                        errors.append(res)
-                        if res.code == "token_expired":
-                            return {}
-            return {}
-
-        portfolios_raw = await _call_first(
-            ["list_accessible_portfolios", "broker_portfolios", "get_portfolios", "portfolios"]
-        )
-        portfolio_ids = _extract_portfolio_ids(portfolios_raw)
-        targets: list[str | None] = list(portfolio_ids) if portfolio_ids else [None]
-
-        async def _fetch_portfolio(pid: str | None) -> dict[str, Any]:
-            overview_raw, cash_raw, holdings_raw = await asyncio.gather(
-                _call_first(["get_portfolio_overview", "broker_overview", "overview"], pid),
-                _call_first(["get_portfolio_cash_breakdown", "broker_cash_breakdown", "cash_breakdown"], pid),
-                _call_first(["get_portfolio_holdings", "broker_holdings", "holdings"], pid),
-            )
-            return build_portfolio_summary(overview_raw, cash_raw, holdings_raw)
-
-        summaries = await asyncio.gather(*[_fetch_portfolio(pid) for pid in targets])
+        merged, errors, success_count = await fetch_aggregated_portfolio(broker)
         if any(err.code == "token_expired" for err in errors):
             raise HTTPException(status_code=401, detail="Scalable Capital session expired. Please reconnect.")
         if errors and success_count == 0:
             raise HTTPException(status_code=502, detail=errors[0].message)
-
-        merged = merge_portfolio_summaries(list(summaries))
-        quote_tool = next((c for c in ("get_security_quote", "broker_quote", "get_quote") if c in tool_map), None)
-        missing_isins = list(
-            {
-                str(holding["isin"])
-                for holding in merged.get("holdings", [])
-                if holding.get("isin") and float(holding.get("current_quote") or 0.0) <= 0.0
-            }
-        )
-        if quote_tool and missing_isins:
-            quote_spec = tool_map[quote_tool]
-            active_portfolio_id = next(
-                (
-                    pid
-                    for pid, summary in zip(targets, summaries, strict=True)
-                    if pid and (summary.get("holdings") or float(summary.get("total_valuation") or 0.0) > 0)
-                ),
-                portfolio_ids[0] if portfolio_ids else None,
-            )
-
-            async def _fetch_quote(isin_value: str) -> tuple[str, float | None]:
-                for candidate_args in _candidate_quote_args(quote_spec, isin_value, active_portfolio_id):
-                    quote_res = await broker.call_tool(quote_tool, candidate_args)
-                    if isinstance(quote_res, BrokerSuccess):
-                        price = extract_quote_price(quote_res.data)
-                        if price is not None and price > 0:
-                            return isin_value, price
-                return isin_value, None
-
-            quote_pairs = await asyncio.gather(*[_fetch_quote(isin_val) for isin_val in missing_isins])
-            quote_map = {k: v for k, v in quote_pairs if v is not None and v > 0}
-            if quote_map:
-                merged["holdings"] = [
-                    apply_quote_to_holding(holding, quote_map[str(holding.get("isin") or "")])
-                    if float(holding.get("current_quote") or 0.0) <= 0.0 and str(holding.get("isin") or "") in quote_map
-                    else holding
-                    for holding in merged["holdings"]
-                ]
-
         return merged
+
+    @app.get("/api/stocks/search")
+    async def search_stocks_endpoint(q: str = Query(default="", max_length=80)) -> dict[str, Any]:
+        items = await research.search_stocks(q, limit=8)
+        return {"items": items}
+
+    @app.get("/api/watchlist")
+    async def get_watchlist(request: Request) -> JSONResponse:
+        owner_id, new_cookie = _resolve_watchlist_owner(request)
+        records = store.list_watchlist(owner_id, seed_if_new=True)
+        raw_items = [
+            {"ticker": r.ticker, "name": r.name, "exchange": r.exchange, "isin": r.isin}
+            for r in records
+        ]
+        quoted = await research.get_watchlist_quotes(raw_items)
+        return _json_with_visitor({"items": quoted}, new_cookie)
+
+    @app.post("/api/watchlist")
+    async def add_watchlist_item_endpoint(body: WatchlistAddRequest, request: Request) -> JSONResponse:
+        clean_ticker = body.ticker.strip().upper()
+        if not clean_ticker:
+            raise HTTPException(status_code=422, detail="Ticker cannot be blank.")
+        owner_id, new_cookie = _resolve_watchlist_owner(request)
+        record = store.add_watchlist_item(
+            owner_id=owner_id,
+            ticker=clean_ticker,
+            name=body.name,
+            exchange=body.exchange,
+            isin=body.isin,
+        )
+        _cookie, broker = await _resolve_request_broker(request)
+        synced, resolved_isin = await sync_watchlist_add(
+            broker=broker,
+            ticker=clean_ticker,
+            name=body.name,
+            isin=body.isin,
+        )
+        if resolved_isin and resolved_isin != record.isin:
+            record = store.add_watchlist_item(
+                owner_id=owner_id,
+                ticker=clean_ticker,
+                name=record.name,
+                exchange=record.exchange,
+                isin=resolved_isin,
+            )
+        quoted = await research.get_watchlist_quotes(
+            [{"ticker": record.ticker, "name": record.name, "exchange": record.exchange, "isin": record.isin}]
+        )
+        return _json_with_visitor(
+            {"item": quoted[0], "scalable_synced": synced},
+            new_cookie,
+        )
+
+    @app.delete("/api/watchlist/{ticker}")
+    async def remove_watchlist_item_endpoint(ticker: str, request: Request) -> JSONResponse:
+        owner_id, new_cookie = _resolve_watchlist_owner(request)
+        existing = next(
+            (r for r in store.list_watchlist(owner_id, seed_if_new=True) if r.ticker == ticker.upper().strip()),
+            None,
+        )
+        removed = store.remove_watchlist_item(owner_id, ticker)
+        _cookie, broker = await _resolve_request_broker(request)
+        synced_remove = await sync_watchlist_remove(
+            broker=broker,
+            ticker=ticker,
+            isin=existing.isin if existing else "",
+        )
+        return _json_with_visitor(
+            {"ok": removed, "ticker": ticker.upper().strip(), "scalable_synced": synced_remove},
+            new_cookie,
+        )
+
+    @app.post("/api/watchlist/import-scalable")
+    async def import_scalable_watchlist(request: Request) -> JSONResponse:
+        owner_id, new_cookie = _resolve_watchlist_owner(request)
+        _cookie, broker = await _resolve_request_broker(request)
+        if isinstance(broker, NullBrokerPort):
+            raise HTTPException(status_code=401, detail="Connect your Scalable Capital account first.")
+        imported, errors, success_count = await import_scalable_holdings_to_watchlist(
+            broker=broker,
+            toolkit=research,
+            store=store,
+            owner_id=owner_id,
+        )
+        if any(err.code == "token_expired" for err in errors):
+            raise HTTPException(status_code=401, detail="Scalable Capital session expired. Please reconnect.")
+        if errors and success_count == 0:
+            raise HTTPException(status_code=502, detail=errors[0].message)
+        records = store.list_watchlist(owner_id, seed_if_new=True)
+        quoted = await research.get_watchlist_quotes(
+            [{"ticker": r.ticker, "name": r.name, "exchange": r.exchange, "isin": r.isin} for r in records]
+        )
+        return _json_with_visitor(
+            {"items": quoted, "imported_count": len(imported)},
+            new_cookie,
+        )
+
+    @app.get("/api/fx-rate")
+    async def fx_rate() -> dict[str, Any]:
+        rates = await research.get_fx_rates()
+        return {"eur_usd": rates.get("USD", 1.085), "rates_per_eur": rates}
+
+    @app.get("/api/news")
+    async def watchlist_news(
+        request: Request,
+        tickers: str = Query(default="", max_length=1000),
+    ) -> JSONResponse:
+        owner_id, new_cookie = _resolve_watchlist_owner(request)
+        requested = [t.strip().upper() for t in tickers.split(",") if t.strip()]
+        if not requested:
+            records = store.list_watchlist(owner_id, seed_if_new=True)
+            requested = [r.ticker for r in records]
+        items = await research.get_watchlist_news(requested, limit_per_ticker=6)
+        return _json_with_visitor({"items": items}, new_cookie)
 
     @app.post("/api/chat")
     async def chat_stream(body: ChatRequest, request: Request) -> StreamingResponse:
@@ -405,6 +424,7 @@ def create_app(
                 deep_debate=body.deep_debate,
                 session_key=session_key,
                 client_ip=client_ip,
+                preferred_currency=body.preferred_currency,
             ):
                 ev_type = str(event.get("type", "message"))
                 yield f"event: {ev_type}\ndata: {json.dumps(event)}\n\n"

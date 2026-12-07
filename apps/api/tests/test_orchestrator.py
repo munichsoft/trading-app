@@ -36,6 +36,15 @@ class FakeMarketProvider:
     def fetch_sec_submissions(self, ticker: str) -> dict:
         return {"ticker": ticker.upper(), "cik": "0001730168", "entity_name": "Broadcom", "recent_filings": []}
 
+    def search_market_quotes(self, query: str, limit: int = 8) -> list[dict]:
+        return []
+
+    def fetch_quote_brief(self, ticker: str) -> dict:
+        return {"ticker": ticker.upper(), "name": "Broadcom Inc.", "currency": "USD", "price": 350.0, "previous_close": 345.0}
+
+    def fetch_ticker_news(self, ticker: str, limit: int = 6) -> list[dict]:
+        return []
+
 
 class FakeDebateRunner:
     def __init__(self) -> None:

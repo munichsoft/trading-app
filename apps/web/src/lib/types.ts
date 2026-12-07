@@ -129,3 +129,53 @@ export interface HealthStatus {
   gemini_model: string;
   scalable_mcp_url: string;
 }
+
+export interface StockSearchItem {
+  symbol: string;
+  name: string;
+  exchange: string;
+  quote_type: string;
+  sector: string;
+}
+
+export interface WatchlistSidebarItem {
+  ticker: string;
+  name: string;
+  exchange: string;
+  isin: string;
+  currency: string;
+  price: number | null;
+  change_pct: number | null;
+}
+
+export interface WatchlistAddResult {
+  item: WatchlistSidebarItem;
+  scalable_synced: boolean;
+}
+
+export interface WatchlistImportResult {
+  items: WatchlistSidebarItem[];
+  imported_count: number;
+}
+
+export type NewsImportance = "important" | "general";
+
+export interface NewsArticleItem {
+  id: string;
+  tickers: string[];
+  title: string;
+  summary: string;
+  publisher: string;
+  published_at: string;
+  url: string;
+  importance: NewsImportance;
+  category_tag: string;
+}
+
+export type DisplayCurrency = "USD" | "EUR";
+
+export interface FxRateResponse {
+  eur_usd: number;
+  rates_per_eur?: Record<string, number>;
+}
+

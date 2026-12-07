@@ -1,7 +1,10 @@
 import type {
   ChatMessage,
   DeepDebateData,
+  DisplayCurrency,
+  FxRateResponse,
   HealthStatus,
+  NewsArticleItem,
   PortfolioHolding,
   PortfolioSummaryData,
   Result,
@@ -9,9 +12,13 @@ import type {
   SecFilingItem,
   SecFilingsData,
   StockMetrics,
+  StockSearchItem,
   StreamEvent,
   TrendCode,
+  WatchlistAddResult,
   WatchlistEvalItem,
+  WatchlistImportResult,
+  WatchlistSidebarItem,
   WidgetPayload,
 } from "./types";
 
@@ -309,6 +316,7 @@ export function parseSseLines(rawChunk: string): StreamEvent[] {
 export interface StreamChatTurnParams {
   messages: ChatMessage[];
   deepDebate: boolean;
+  preferredCurrency?: DisplayCurrency;
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
 }
@@ -325,6 +333,7 @@ export async function* streamChatTurn(
       body: JSON.stringify({
         messages: params.messages,
         deep_debate: params.deepDebate,
+        preferred_currency: params.preferredCurrency ?? "USD",
       }),
       signal: params.signal,
     });
@@ -437,3 +446,230 @@ export async function logoutScalable(fetchImpl?: typeof fetch): Promise<Result<b
     fetchImpl,
   );
 }
+
+function parseWatchlistSidebarItem(raw: unknown): WatchlistSidebarItem | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const ticker = readString(raw, "ticker");
+  if (!ticker) {
+    return null;
+  }
+  return {
+    ticker,
+    name: readString(raw, "name", ticker),
+    exchange: readString(raw, "exchange"),
+    isin: readString(raw, "isin"),
+    currency: readString(raw, "currency", "USD"),
+    price: readNullableNumber(raw, "price"),
+    change_pct: readNullableNumber(raw, "change_pct"),
+  };
+}
+
+function parseWatchlistSidebarList(rawItems: unknown): WatchlistSidebarItem[] {
+  if (!Array.isArray(rawItems)) {
+    return [];
+  }
+  const items: WatchlistSidebarItem[] = [];
+  for (const entry of rawItems) {
+    const parsed = parseWatchlistSidebarItem(entry);
+    if (parsed !== null) {
+      items.push(parsed);
+    }
+  }
+  return items;
+}
+
+export async function searchStocks(
+  query: string,
+  fetchImpl?: typeof fetch,
+): Promise<Result<StockSearchItem[]>> {
+  const clean = query.trim();
+  if (!clean) {
+    return { ok: true, data: [] };
+  }
+  return requestJson(
+    `/api/stocks/search?q=${encodeURIComponent(clean)}`,
+    { cache: "no-store" },
+    (raw) => {
+      const rawItems = raw["items"];
+      if (!Array.isArray(rawItems)) {
+        return null;
+      }
+      const items: StockSearchItem[] = [];
+      for (const entry of rawItems) {
+        if (!isRecord(entry)) {
+          continue;
+        }
+        const symbol = readString(entry, "symbol");
+        if (!symbol) {
+          continue;
+        }
+        items.push({
+          symbol,
+          name: readString(entry, "name", symbol),
+          exchange: readString(entry, "exchange"),
+          quote_type: readString(entry, "quote_type", "EQUITY"),
+          sector: readString(entry, "sector"),
+        });
+      }
+      return items;
+    },
+    fetchImpl,
+  );
+}
+
+export async function fetchWatchlist(
+  fetchImpl?: typeof fetch,
+): Promise<Result<WatchlistSidebarItem[]>> {
+  return requestJson(
+    "/api/watchlist",
+    { cache: "no-store" },
+    (raw) => (Array.isArray(raw["items"]) ? parseWatchlistSidebarList(raw["items"]) : null),
+    fetchImpl,
+  );
+}
+
+export async function addWatchlistTicker(
+  params: { ticker: string; name?: string; exchange?: string; isin?: string },
+  fetchImpl?: typeof fetch,
+): Promise<Result<WatchlistAddResult>> {
+  return requestJson(
+    "/api/watchlist",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ticker: params.ticker,
+        name: params.name ?? "",
+        exchange: params.exchange ?? "",
+        isin: params.isin ?? "",
+      }),
+    },
+    (raw) => {
+      const item = parseWatchlistSidebarItem(raw["item"]);
+      if (!item) {
+        return null;
+      }
+      return {
+        item,
+        scalable_synced: raw["scalable_synced"] === true,
+      };
+    },
+    fetchImpl,
+  );
+}
+
+export async function removeWatchlistTicker(
+  ticker: string,
+  fetchImpl?: typeof fetch,
+): Promise<Result<{ ok: boolean; ticker: string }>> {
+  return requestJson(
+    `/api/watchlist/${encodeURIComponent(ticker.toUpperCase().trim())}`,
+    { method: "DELETE" },
+    (raw) => ({
+      ok: raw["ok"] === true,
+      ticker: readString(raw, "ticker", ticker.toUpperCase().trim()),
+    }),
+    fetchImpl,
+  );
+}
+
+export async function importScalableHoldingsToWatchlist(
+  fetchImpl?: typeof fetch,
+): Promise<Result<WatchlistImportResult>> {
+  return requestJson(
+    "/api/watchlist/import-scalable",
+    { method: "POST" },
+    (raw) => {
+      if (!Array.isArray(raw["items"])) {
+        return null;
+      }
+      return {
+        items: parseWatchlistSidebarList(raw["items"]),
+        imported_count: readNumber(raw, "imported_count"),
+      };
+    },
+    fetchImpl,
+  );
+}
+
+export async function fetchWatchlistNews(
+  tickers?: readonly string[],
+  fetchImpl?: typeof fetch,
+): Promise<Result<NewsArticleItem[]>> {
+  const clean = (tickers ?? []).map((t) => t.trim().toUpperCase()).filter(Boolean);
+  const query = clean.length > 0 ? `?tickers=${encodeURIComponent(clean.join(","))}` : "";
+  return requestJson(
+    `/api/news${query}`,
+    { cache: "no-store" },
+    (raw) => {
+      const rawItems = raw["items"];
+      if (!Array.isArray(rawItems)) {
+        return null;
+      }
+      const items: NewsArticleItem[] = [];
+      for (const entry of rawItems) {
+        if (!isRecord(entry)) {
+          continue;
+        }
+        const title = readString(entry, "title");
+        if (!title) {
+          continue;
+        }
+        const rawTickers = entry["tickers"];
+        const tickerList: string[] = [];
+        if (Array.isArray(rawTickers)) {
+          for (const tk of rawTickers) {
+            if (typeof tk === "string" && tk.trim()) {
+              tickerList.push(tk.trim().toUpperCase());
+            }
+          }
+        }
+        items.push({
+          id: readString(entry, "id", title),
+          tickers: tickerList,
+          title,
+          summary: readString(entry, "summary"),
+          publisher: readString(entry, "publisher", "Market Feed"),
+          published_at: readString(entry, "published_at"),
+          url: readString(entry, "url"),
+          importance: entry["importance"] === "important" ? "important" : "general",
+          category_tag: readString(entry, "category_tag", "Market News"),
+        });
+      }
+      return items;
+    },
+    fetchImpl,
+  );
+}
+
+export async function fetchFxRate(
+  fetchImpl?: typeof fetch,
+): Promise<Result<FxRateResponse>> {
+  return requestJson(
+    "/api/fx-rate",
+    { cache: "no-store" },
+    (raw) => {
+      const rate = raw["eur_usd"];
+      if (typeof rate !== "number" || !Number.isFinite(rate) || rate <= 0) {
+        return null;
+      }
+      const rawRates = raw["rates_per_eur"];
+      const ratesPerEur: Record<string, number> = {};
+      if (isRecord(rawRates)) {
+        for (const [k, v] of Object.entries(rawRates)) {
+          if (typeof v === "number" && Number.isFinite(v) && v > 0) {
+            ratesPerEur[k.toUpperCase()] = v;
+          }
+        }
+      }
+      return {
+        eur_usd: rate,
+        ...(Object.keys(ratesPerEur).length > 0 ? { rates_per_eur: ratesPerEur } : {}),
+      };
+    },
+    fetchImpl,
+  );
+}
+

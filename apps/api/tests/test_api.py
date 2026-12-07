@@ -36,6 +36,15 @@ class FakeMarketProvider:
     def fetch_sec_submissions(self, ticker: str) -> dict:
         return {"ticker": ticker.upper(), "cik": "0001652044", "entity_name": "Alphabet", "recent_filings": []}
 
+    def search_market_quotes(self, query: str, limit: int = 8) -> list[dict]:
+        return []
+
+    def fetch_quote_brief(self, ticker: str) -> dict:
+        return {"ticker": ticker.upper(), "name": ticker.upper(), "currency": "USD", "price": 195.0, "previous_close": 190.0}
+
+    def fetch_ticker_news(self, ticker: str, limit: int = 6) -> list[dict]:
+        return []
+
 
 class FakeLlm:
     async def generate(self, history, tool_specs, system_instruction) -> LlmResponse:
@@ -421,3 +430,204 @@ async def test_portfolio_endpoint_enriches_missing_quotes_via_get_security_quote
         assert h["return_pct"] == 10.0
         assert h["reached_5pct"] is True
 
+
+@pytest.mark.asyncio
+async def test_watchlist_search_and_important_news_endpoints(tmp_path):
+    class RichApiMarketProvider(FakeMarketProvider):
+        def search_market_quotes(self, query: str, limit: int = 8) -> list[dict]:
+            if "micron" in query.lower():
+                return [{"symbol": "MU", "shortname": "Micron Technology, Inc.", "exchDisp": "NASDAQ", "quoteType": "EQUITY"}]
+            if "asml" in query.lower():
+                return [{"symbol": "ASML", "shortname": "ASML Holding", "exchDisp": "NASDAQ", "quoteType": "EQUITY"}]
+            return []
+
+        def fetch_quote_brief(self, ticker: str) -> dict:
+            return {
+                "ticker": ticker.upper(),
+                "name": f"{ticker.upper()} Corp",
+                "exchange": "NASDAQ",
+                "currency": "USD",
+                "price": 150.0,
+                "previous_close": 140.0,
+            }
+
+        def fetch_ticker_news(self, ticker: str, limit: int = 6) -> list[dict]:
+            if ticker.upper() == "ASML":
+                return [
+                    {
+                        "id": "asml-gen",
+                        "content": {
+                            "title": "Chip equipment makers watch Europe demand",
+                            "summary": "Industry note.",
+                            "pubDate": "2026-12-07T14:00:00Z",
+                            "provider": {"displayName": "WSJ"},
+                            "clickThroughUrl": {"url": "https://example.com/asml-gen"},
+                        },
+                    },
+                    {
+                        "id": "asml-imp",
+                        "content": {
+                            "title": "ASML Raises 2027 Revenue Guidance After Bookings Surge",
+                            "summary": "Earnings guidance lifted.",
+                            "pubDate": "2026-12-07T10:00:00Z",
+                            "provider": {"displayName": "Reuters"},
+                            "clickThroughUrl": {"url": "https://example.com/asml-imp"},
+                        },
+                    },
+                ]
+            return []
+
+    settings = Settings(
+        GEMINI_API_KEY="fake-gemini-key",
+        SESSION_SECRET="test-session-secret-wl",
+        PUBLIC_APP_URL="http://localhost:3000",
+    )
+    oauth = ScalableOAuthClient(http_client=httpx.AsyncClient(transport=_mock_oauth_transport()))
+    store = SessionStore(secret_key=settings.session_secret, db_path=tmp_path / "sessions_wl.db")
+    toolkit = ResearchToolkit(data_provider=RichApiMarketProvider(), gemini_api_key="fake-gemini-key")
+
+    class WatchlistMcpBackend:
+        def __init__(self) -> None:
+            self.synced_adds: list[dict] = []
+            self.synced_removes: list[dict] = []
+
+        async def list_tools(self) -> list[McpToolSpec]:
+            return [
+                McpToolSpec(name="list_accessible_portfolios", description="List", input_schema={}),
+                McpToolSpec(name="get_portfolio_holdings", description="Holdings", input_schema={}),
+                McpToolSpec(
+                    name="search_securities",
+                    description="Search",
+                    input_schema={"type": "object", "properties": {"query": {"type": "string"}}},
+                ),
+                McpToolSpec(
+                    name="broker_watchlist_add",
+                    description="Add",
+                    input_schema={"type": "object", "properties": {"isin": {"type": "string"}}},
+                ),
+                McpToolSpec(
+                    name="broker_watchlist_remove",
+                    description="Remove",
+                    input_schema={"type": "object", "properties": {"isin": {"type": "string"}}},
+                ),
+            ]
+
+        async def call_tool(self, name: str, arguments: dict) -> object:
+            if name == "list_accessible_portfolios":
+                return {"portfolios": [{"id": "p_1"}]}
+            if name == "get_portfolio_holdings":
+                return {"holdings": [{"name": "Micron", "isin": "US5951121038", "symbol": "MU", "filled": 1}]}
+            if name == "search_securities":
+                return {"items": [{"symbol": "ASML", "name": "ASML Holding", "isin": "NL0010273215"}]}
+            if name == "broker_watchlist_add":
+                self.synced_adds.append(arguments)
+                return {"ok": True}
+            if name == "broker_watchlist_remove":
+                self.synced_removes.append(arguments)
+                return {"ok": True}
+            return {}
+
+    mcp_backend = WatchlistMcpBackend()
+    app = create_app(
+        settings=settings,
+        session_store=store,
+        oauth_client=oauth,
+        toolkit=toolkit,
+        llm_backend=FakeLlm(),
+        mcp_backend_factory=lambda token: mcp_backend,
+    )
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        # 1. Search stocks endpoint works publicly & whitespace add fails cleanly with 422
+        s_res = await client.get("/api/stocks/search?q=Micron")
+        assert s_res.status_code == 200
+        assert s_res.json()["items"][0]["symbol"] == "MU"
+        blank_res = await client.post("/api/watchlist", json={"ticker": "   "})
+        assert blank_res.status_code == 422
+
+        # Unauthenticated holdings import rejects cleanly with 401
+        imp_unauth = await client.post("/api/watchlist/import-scalable")
+        assert imp_unauth.status_code == 401
+
+        # 2. First /api/watchlist call seeds starter tickers & issues persistent tg_visitor cookie
+        w0 = await client.get("/api/watchlist")
+        assert w0.status_code == 200
+        assert [i["ticker"] for i in w0.json()["items"]] == ["NVDA", "AVGO", "GOOGL", "MU"]
+        assert w0.json()["items"][0]["price"] == 150.0
+
+        # Connect Scalable -> adding ASML syncs BOTH locally and via Scalable MCP
+        from urllib.parse import parse_qs, urlparse
+
+        login_res = await client.get("/api/auth/scalable/login", follow_redirects=False)
+        state = parse_qs(urlparse(login_res.headers["location"]).query)["state"][0]
+        await client.get(f"/api/auth/scalable/callback?code=c1&state={state}", follow_redirects=False)
+
+        add_res = await client.post("/api/watchlist", json={"ticker": "ASML", "name": "ASML Holding", "exchange": "NASDAQ"})
+        assert add_res.status_code == 200
+        assert add_res.json()["item"]["ticker"] == "ASML"
+        assert add_res.json()["scalable_synced"] is True
+        assert mcp_backend.synced_adds == [{"isin": "NL0010273215"}]
+
+        # Connected import-scalable succeeds and skips already-seeded MU without error
+        imp_res = await client.post("/api/watchlist/import-scalable")
+        assert imp_res.status_code == 200
+        assert imp_res.json()["imported_count"] == 0
+
+        # 3. Important news sorted FIRST, then general watchlist news
+        news_res = await client.get("/api/news?tickers=ASML")
+        assert news_res.status_code == 200
+        news_items = news_res.json()["items"]
+        assert [n["importance"] for n in news_items] == ["important", "general"]
+        assert news_items[0]["category_tag"] == "Earnings"
+
+        # 4. Connected DELETE syncs removal to Scalable MCP via stored ISIN
+        del_asml = await client.delete("/api/watchlist/ASML")
+        assert del_asml.status_code == 200
+        assert del_asml.json()["scalable_synced"] is True
+        assert mcp_backend.synced_removes == [{"isin": "NL0010273215"}]
+        w_after = await client.get("/api/watchlist")
+        assert "ASML" not in [i["ticker"] for i in w_after.json()["items"]]
+
+
+@pytest.mark.asyncio
+async def test_fx_rate_and_preferred_currency_in_chat(tmp_path):
+    captured_instructions: list[str] = []
+
+    class CapturingLlm:
+        async def generate(self, history, tool_specs, system_instruction) -> LlmResponse:
+            captured_instructions.append(system_instruction)
+            return LlmResponse(text="GOOGL is EUR 178.90.")
+
+    settings = Settings(
+        GEMINI_API_KEY="fake-gemini-key",
+        SESSION_SECRET="test-session-secret-fx",
+        PUBLIC_APP_URL="http://localhost:3000",
+    )
+    oauth = ScalableOAuthClient(http_client=httpx.AsyncClient(transport=_mock_oauth_transport()))
+    store = SessionStore(secret_key=settings.session_secret, db_path=tmp_path / "sessions_fx.db")
+    toolkit = ResearchToolkit(data_provider=FakeMarketProvider(), gemini_api_key="fake-gemini-key")
+
+    app = create_app(
+        settings=settings,
+        session_store=store,
+        oauth_client=oauth,
+        toolkit=toolkit,
+        llm_backend=CapturingLlm(),
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        fx_res = await client.get("/api/fx-rate")
+        assert fx_res.status_code == 200
+        assert fx_res.json()["eur_usd"] == 1.09
+
+        chat_res = await client.post(
+            "/api/chat",
+            json={
+                "messages": [{"role": "user", "content": "Analyze GOOGL"}],
+                "deep_debate": False,
+                "preferred_currency": "EUR",
+            },
+        )
+        assert chat_res.status_code == 200
+        assert any("Preferred display currency: EUR" in instr for instr in captured_instructions)
