@@ -3,14 +3,9 @@
 import type { ReactNode } from "react";
 import { Briefcase, ExternalLink, ShieldCheck, TrendingUp } from "lucide-react";
 
+import { MarkdownContent } from "@/components/MarkdownContent";
+import { computeUpsidePct, formatNum, rsiBadgeTone, type RsiTone } from "@/lib/formatters";
 import type { StockMetrics, TrendCode, WidgetPayload } from "@/lib/types";
-
-function formatNum(val: number | null, prefix = "", suffix = ""): string {
-  if (val === null || !Number.isFinite(val)) {
-    return "—";
-  }
-  return `${prefix}${val.toFixed(2)}${suffix}`;
-}
 
 const TREND_BADGE_MAP: Record<TrendCode, string> = {
   strong_bullish: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
@@ -18,6 +13,12 @@ const TREND_BADGE_MAP: Record<TrendCode, string> = {
   testing_200_sma: "border-amber-500/40 bg-amber-500/15 text-amber-300",
   below_200_sma: "border-rose-500/40 bg-rose-500/15 text-rose-300",
   insufficient_history: "border-slate-500/40 bg-slate-500/15 text-slate-300",
+};
+
+const RSI_COLOR_MAP: Record<RsiTone, string> = {
+  oversold: "text-emerald-300",
+  overbought: "text-rose-300",
+  neutral: "text-white",
 };
 
 function signalBadgeClass(signal: string): string {
@@ -36,18 +37,22 @@ function signalBadgeClass(signal: string): string {
 
 function MetricsCard({ m }: { m: StockMetrics }): ReactNode {
   const ccy = `${m.currency} `;
+  const upside = computeUpsidePct(m.price, m.target_mean);
+  const rsiTone = rsiBadgeTone(m.rsi_14);
+
   return (
-    <div className="rounded-2xl border border-white/10 bg-slate-900/75 p-4 backdrop-blur-md">
+    <div className="rounded-2xl border border-white/10 bg-slate-900/75 p-4 shadow-lg backdrop-blur-md">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
         <div>
           <div className="flex items-center gap-2">
             <span className="text-base font-semibold text-white">{m.name}</span>
-            <span className="rounded-md bg-sky-500/15 px-2 py-0.5 text-xs font-medium text-sky-300">
+            <span className="rounded-md bg-sky-500/15 px-2 py-0.5 text-xs font-semibold text-sky-300">
               {m.ticker}
             </span>
           </div>
           <p className="mt-0.5 text-xs text-slate-400">
-            Rec: {m.recommendation} • Next Earnings: {m.next_earnings_date ?? "N/A"}
+            Consensus: <span className="text-slate-200">{m.recommendation}</span> • Next Earnings:{" "}
+            <span className="text-slate-200">{m.next_earnings_date ?? "N/A"}</span>
           </p>
         </div>
         <span
@@ -57,43 +62,56 @@ function MetricsCard({ m }: { m: StockMetrics }): ReactNode {
         </span>
       </div>
 
-      <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4">
-        <div className="rounded-xl bg-white/5 p-2.5">
+      <div className="mt-3 grid grid-cols-2 gap-2.5 tabular-nums sm:grid-cols-4">
+        <div className="rounded-xl border border-white/5 bg-white/[0.04] p-2.5">
           <div className="text-[11px] uppercase tracking-wider text-slate-400">Price</div>
           <div className="mt-1 text-sm font-semibold text-white">
             {ccy}
             {m.price.toFixed(2)}
           </div>
         </div>
-        <div className="rounded-xl bg-white/5 p-2.5">
+        <div className="rounded-xl border border-white/5 bg-white/[0.04] p-2.5">
           <div className="text-[11px] uppercase tracking-wider text-slate-400">Fwd P/E • PEG</div>
           <div className="mt-1 text-sm font-semibold text-white">
             {formatNum(m.pe_forward, "", "x")} • {formatNum(m.peg)}
           </div>
         </div>
-        <div className="rounded-xl bg-white/5 p-2.5">
+        <div className="rounded-xl border border-white/5 bg-white/[0.04] p-2.5">
           <div className="text-[11px] uppercase tracking-wider text-slate-400">14-Day RSI</div>
-          <div className="mt-1 text-sm font-semibold text-white">{formatNum(m.rsi_14)}</div>
-        </div>
-        <div className="rounded-xl bg-white/5 p-2.5">
-          <div className="text-[11px] uppercase tracking-wider text-slate-400">Wall St Target</div>
-          <div className="mt-1 text-sm font-semibold text-teal-300">
-            {formatNum(m.target_mean, ccy)}
+          <div className={`mt-1 text-sm font-semibold ${RSI_COLOR_MAP[rsiTone]}`}>
+            {formatNum(m.rsi_14)}
+            {rsiTone === "oversold" ? (
+              <span className="ml-1.5 text-[10px] font-medium text-emerald-300/80">Oversold</span>
+            ) : rsiTone === "overbought" ? (
+              <span className="ml-1.5 text-[10px] font-medium text-rose-300/80">Overbought</span>
+            ) : null}
           </div>
         </div>
-        <div className="rounded-xl bg-white/5 p-2.5">
+        <div className="rounded-xl border border-white/5 bg-white/[0.04] p-2.5">
+          <div className="text-[11px] uppercase tracking-wider text-slate-400">Wall St Target</div>
+          <div className="mt-1 flex items-baseline gap-1.5 text-sm font-semibold text-teal-300">
+            <span>{formatNum(m.target_mean, ccy)}</span>
+            {upside !== null ? (
+              <span className={`text-[11px] ${upside >= 0 ? "text-emerald-300" : "text-rose-300"}`}>
+                ({upside >= 0 ? "+" : ""}
+                {upside.toFixed(1)}%)
+              </span>
+            ) : null}
+          </div>
+        </div>
+        <div className="rounded-xl border border-white/5 bg-white/[0.04] p-2.5">
           <div className="text-[11px] uppercase tracking-wider text-slate-400">50-Day SMA</div>
           <div className="mt-1 text-sm font-medium text-slate-200">{formatNum(m.sma_50, ccy)}</div>
         </div>
-        <div className="rounded-xl bg-white/5 p-2.5">
+        <div className="rounded-xl border border-white/5 bg-white/[0.04] p-2.5">
           <div className="text-[11px] uppercase tracking-wider text-slate-400">200-Day SMA</div>
           <div className="mt-1 text-sm font-medium text-slate-200">{formatNum(m.sma_200, ccy)}</div>
         </div>
-        <div className="rounded-xl bg-white/5 p-2.5">
+        <div className="rounded-xl border border-white/5 bg-white/[0.04] p-2.5">
           <div className="text-[11px] uppercase tracking-wider text-slate-400">52W Low</div>
           <div className="mt-1 text-sm font-medium text-slate-200">{formatNum(m.low_52w, ccy)}</div>
         </div>
-        <div className="rounded-xl bg-white/5 p-2.5">
+        <div className="rounded-xl border border-white/5 bg-white/[0.04] p-2.5">
           <div className="text-[11px] uppercase tracking-wider text-slate-400">52W High</div>
           <div className="mt-1 text-sm font-medium text-slate-200">{formatNum(m.high_52w, ccy)}</div>
         </div>
@@ -109,12 +127,12 @@ export function WidgetRenderer({ widget }: { widget: WidgetPayload }): ReactNode
 
     case "comparison_table":
       return (
-        <div className="overflow-x-auto rounded-2xl border border-white/10 bg-slate-900/75 p-4 backdrop-blur-md">
+        <div className="overflow-x-auto rounded-2xl border border-white/10 bg-slate-900/75 p-4 shadow-lg backdrop-blur-md">
           <div className="mb-3 flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-sky-300">
             <TrendingUp className="h-4 w-4" />
             Stock Comparison Matrix
           </div>
-          <table className="w-full min-w-[680px] border-collapse text-left text-xs">
+          <table className="w-full min-w-[700px] border-collapse text-left text-xs tabular-nums">
             <thead>
               <tr className="border-b border-white/10 text-slate-400">
                 <th className="py-2 pr-3">Ticker</th>
@@ -130,8 +148,13 @@ export function WidgetRenderer({ widget }: { widget: WidgetPayload }): ReactNode
             <tbody>
               {widget.items.map((item) => {
                 const ccy = `${item.currency} `;
+                const upside = computeUpsidePct(item.price, item.target_mean);
+                const rsiTone = rsiBadgeTone(item.rsi_14);
                 return (
-                  <tr key={item.ticker} className="border-b border-white/5 text-slate-200">
+                  <tr
+                    key={item.ticker}
+                    className="border-b border-white/5 text-slate-200 transition hover:bg-white/[0.02]"
+                  >
                     <td className="py-2.5 pr-3 font-semibold text-white">
                       {item.ticker}
                       <div className="text-[11px] font-normal text-slate-400">{item.name}</div>
@@ -142,12 +165,24 @@ export function WidgetRenderer({ widget }: { widget: WidgetPayload }): ReactNode
                     </td>
                     <td className="py-2.5 pr-3">{formatNum(item.pe_forward, "", "x")}</td>
                     <td className="py-2.5 pr-3">{formatNum(item.peg)}</td>
-                    <td className="py-2.5 pr-3">{formatNum(item.rsi_14)}</td>
+                    <td className={`py-2.5 pr-3 font-medium ${RSI_COLOR_MAP[rsiTone]}`}>
+                      {formatNum(item.rsi_14)}
+                    </td>
                     <td className="py-2.5 pr-3">
                       {formatNum(item.sma_50, ccy)} / {formatNum(item.sma_200, ccy)}
                     </td>
                     <td className="py-2.5 pr-3 text-teal-300">
                       {formatNum(item.target_mean, ccy)}
+                      {upside !== null ? (
+                        <span
+                          className={`ml-1 text-[10px] ${
+                            upside >= 0 ? "text-emerald-300" : "text-rose-300"
+                          }`}
+                        >
+                          ({upside >= 0 ? "+" : ""}
+                          {upside.toFixed(1)}%)
+                        </span>
+                      ) : null}
                     </td>
                     <td className="py-2.5">
                       <span
@@ -166,7 +201,7 @@ export function WidgetRenderer({ widget }: { widget: WidgetPayload }): ReactNode
 
     case "sec_filings":
       return (
-        <div className="rounded-2xl border border-white/10 bg-slate-900/75 p-4 backdrop-blur-md">
+        <div className="rounded-2xl border border-white/10 bg-slate-900/75 p-4 shadow-lg backdrop-blur-md">
           <div className="mb-3 flex items-center justify-between">
             <div className="text-sm font-semibold text-white">
               SEC EDGAR Filings: {widget.data.entity_name} ({widget.data.ticker})
@@ -182,7 +217,7 @@ export function WidgetRenderer({ widget }: { widget: WidgetPayload }): ReactNode
               {widget.data.filings.map((f) => (
                 <div
                   key={`${f.accession_number}-${f.form}`}
-                  className="rounded-xl border border-white/5 bg-white/5 p-3 text-xs text-slate-200"
+                  className="rounded-xl border border-white/5 bg-white/[0.04] p-3 text-xs text-slate-200"
                 >
                   <a
                     href={f.document_url || "#"}
@@ -209,11 +244,11 @@ export function WidgetRenderer({ widget }: { widget: WidgetPayload }): ReactNode
 
     case "watchlist_table":
       return (
-        <div className="overflow-x-auto rounded-2xl border border-white/10 bg-slate-900/75 p-4 backdrop-blur-md">
+        <div className="overflow-x-auto rounded-2xl border border-white/10 bg-slate-900/75 p-4 shadow-lg backdrop-blur-md">
           <div className="mb-2 text-xs font-semibold uppercase tracking-wider text-teal-300">
             Watchlist Entry Zone Analysis
           </div>
-          <table className="w-full min-w-[560px] border-collapse text-left text-xs">
+          <table className="w-full min-w-[560px] border-collapse text-left text-xs tabular-nums">
             <thead>
               <tr className="border-b border-white/10 text-slate-400">
                 <th className="py-2 pr-3">Ticker</th>
@@ -246,14 +281,14 @@ export function WidgetRenderer({ widget }: { widget: WidgetPayload }): ReactNode
       const s = widget.summary;
       const ccy = `${s.currency} `;
       return (
-        <div className="rounded-2xl border border-teal-400/25 bg-slate-900/80 p-4 backdrop-blur-md">
+        <div className="rounded-2xl border border-teal-400/25 bg-slate-900/80 p-4 shadow-lg backdrop-blur-md">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
             <div className="flex items-center gap-2 text-sm font-semibold text-white">
               <Briefcase className="h-4 w-4 text-teal-300" />
               Scalable Capital Portfolio &amp; +5% Targets
             </div>
             {s.total_valuation > 0 ? (
-              <span className="text-xs font-semibold text-teal-300">
+              <span className="text-xs font-semibold tabular-nums text-teal-300">
                 Total: {ccy}
                 {s.total_valuation.toFixed(2)} • Cash: {ccy}
                 {s.cash_balance.toFixed(2)}
@@ -265,7 +300,7 @@ export function WidgetRenderer({ widget }: { widget: WidgetPayload }): ReactNode
             <p className="mt-3 text-xs text-slate-400">No holdings returned.</p>
           ) : (
             <div className="mt-3 overflow-x-auto">
-              <table className="w-full min-w-[600px] border-collapse text-left text-xs">
+              <table className="w-full min-w-[600px] border-collapse text-left text-xs tabular-nums">
                 <thead>
                   <tr className="border-b border-white/10 text-slate-400">
                     <th className="py-2 pr-3">Asset</th>
@@ -278,7 +313,10 @@ export function WidgetRenderer({ widget }: { widget: WidgetPayload }): ReactNode
                 </thead>
                 <tbody>
                   {s.holdings.map((h) => (
-                    <tr key={`${h.isin}-${h.name}`} className="border-b border-white/5 text-slate-200">
+                    <tr
+                      key={`${h.isin}-${h.name}`}
+                      className="border-b border-white/5 text-slate-200"
+                    >
                       <td className="py-2 pr-3 font-semibold text-white">
                         {h.name}
                         <div className="text-[11px] font-normal text-slate-400">{h.isin}</div>
@@ -326,7 +364,7 @@ export function WidgetRenderer({ widget }: { widget: WidgetPayload }): ReactNode
 
     case "deep_debate":
       return (
-        <div className="rounded-2xl border border-sky-400/30 bg-slate-900/80 p-4 backdrop-blur-md">
+        <div className="rounded-2xl border border-sky-400/30 bg-slate-900/80 p-4 shadow-lg backdrop-blur-md">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
             <div>
               <div className="text-sm font-semibold text-white">
@@ -342,43 +380,43 @@ export function WidgetRenderer({ widget }: { widget: WidgetPayload }): ReactNode
           </div>
           <div className="mt-3 space-y-2 text-xs text-slate-300">
             {widget.debate.investment_plan ? (
-              <details open className="rounded-xl bg-white/5 p-3">
+              <details open className="rounded-xl border border-white/5 bg-white/[0.04] p-3">
                 <summary className="cursor-pointer font-semibold text-sky-300">
                   Research Manager &amp; Investment Plan
                 </summary>
-                <p className="mt-2 whitespace-pre-wrap leading-relaxed">
-                  {widget.debate.investment_plan}
-                </p>
+                <div className="mt-2">
+                  <MarkdownContent content={widget.debate.investment_plan} />
+                </div>
               </details>
             ) : null}
             {widget.debate.fundamentals_report ? (
-              <details className="rounded-xl bg-white/5 p-3">
+              <details className="rounded-xl border border-white/5 bg-white/[0.04] p-3">
                 <summary className="cursor-pointer font-semibold text-slate-200">
                   Fundamentals Analyst Report
                 </summary>
-                <p className="mt-2 whitespace-pre-wrap leading-relaxed">
-                  {widget.debate.fundamentals_report}
-                </p>
+                <div className="mt-2">
+                  <MarkdownContent content={widget.debate.fundamentals_report} />
+                </div>
               </details>
             ) : null}
             {widget.debate.market_report ? (
-              <details className="rounded-xl bg-white/5 p-3">
+              <details className="rounded-xl border border-white/5 bg-white/[0.04] p-3">
                 <summary className="cursor-pointer font-semibold text-slate-200">
                   Market &amp; Technical Report
                 </summary>
-                <p className="mt-2 whitespace-pre-wrap leading-relaxed">
-                  {widget.debate.market_report}
-                </p>
+                <div className="mt-2">
+                  <MarkdownContent content={widget.debate.market_report} />
+                </div>
               </details>
             ) : null}
             {widget.debate.final_trade_decision ? (
-              <details className="rounded-xl bg-white/5 p-3">
+              <details className="rounded-xl border border-white/5 bg-white/[0.04] p-3">
                 <summary className="cursor-pointer font-semibold text-teal-300">
                   Portfolio Manager Final Decision
                 </summary>
-                <p className="mt-2 whitespace-pre-wrap leading-relaxed">
-                  {widget.debate.final_trade_decision}
-                </p>
+                <div className="mt-2">
+                  <MarkdownContent content={widget.debate.final_trade_decision} />
+                </div>
               </details>
             ) : null}
           </div>

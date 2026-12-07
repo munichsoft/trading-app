@@ -294,7 +294,7 @@ def _build_system_instruction(broker_connected: bool, deep_debate: bool) -> str:
         "SAFETY POLICY (STRICT):\n"
         "- NEVER execute or suggest automated buy/sell order submission, trades, or money transfers.\n"
         "- Price alert and watchlist management via `sc_*` tools are permitted when requested by the user.\n"
-        "- Present financial metrics cleanly in structured Markdown tables with exact currencies (EUR/USD) and remind users that all investment decisions are theirs.\n\n"
+        "- The web UI automatically renders rich visual tables and cards for tool outputs (`get_quick_metrics`, `compare_stocks`, `get_sec_filings`, `evaluate_watchlist`, `sc_*`). Focus your text reply on concise **Key Takeaways**, valuation edge, technical momentum, risks, and exact currencies (EUR/USD) without duplicating a giant raw table unless asked.\n\n"
         f"{broker_note}\n{debate_note}"
     )
 

@@ -12,8 +12,11 @@ export default function RootLayout({
   children,
 }: Readonly<{ children: ReactNode }>): ReactNode {
   return (
-    <html lang="en">
-      <body className="antialiased selection:bg-sky-500/30 selection:text-sky-100">
+    <html lang="en" suppressHydrationWarning>
+      <body
+        suppressHydrationWarning
+        className="antialiased selection:bg-sky-500/30 selection:text-sky-100"
+      >
         {children}
       </body>
     </html>
