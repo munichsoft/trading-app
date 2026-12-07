@@ -1,0 +1,17 @@
+# Environments & Secrets
+.env
+.venv/
+vendor/tradingagents/.venv/
+*.log
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# OS
+.DS_Store
+
+# Personal / Generated Local Data
+portfolio_dashboard.html
+scratch/
