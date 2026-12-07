@@ -42,27 +42,42 @@ import {
 function ToolPillList({
   tools,
   keyPrefix,
+  showErrors = false,
 }: {
   tools: readonly ToolActivityItem[];
   keyPrefix: string;
+  showErrors?: boolean;
 }): ReactNode {
+  const failedWithMsg = showErrors ? tools.filter((t) => t.done && t.ok === false && t.error) : [];
   return (
-    <div className="flex flex-wrap gap-1.5">
-      {tools.map((t, idx) => (
-        <span
-          key={`${keyPrefix}-${t.name}-${idx}`}
-          className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
-            t.done
-              ? t.ok
-                ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
-                : "border-rose-500/30 bg-rose-500/10 text-rose-300"
-              : "animate-pulse border-sky-500/30 bg-sky-500/10 text-sky-200"
-          }`}
-        >
-          {t.source === "scalable_mcp" ? "MCP: " : ""}
-          {t.name}
-        </span>
-      ))}
+    <div className="space-y-2">
+      <div className="flex flex-wrap gap-1.5">
+        {tools.map((t, idx) => (
+          <span
+            key={`${keyPrefix}-${t.name}-${idx}`}
+            title={t.error}
+            className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
+              t.done
+                ? t.ok
+                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                  : "border-rose-500/30 bg-rose-500/10 text-rose-300"
+                : "animate-pulse border-sky-500/30 bg-sky-500/10 text-sky-200"
+            }`}
+          >
+            {t.source === "scalable_mcp" ? "MCP: " : ""}
+            {t.name}
+          </span>
+        ))}
+      </div>
+      {failedWithMsg.length > 0 ? (
+        <ul className="space-y-1 rounded-lg border border-rose-500/20 bg-rose-500/5 px-2.5 py-2 text-[11px] text-rose-200">
+          {failedWithMsg.map((t, idx) => (
+            <li key={`${keyPrefix}-err-${t.name}-${idx}`}>
+              <span className="font-semibold">{t.name}:</span> {t.error}
+            </li>
+          ))}
+        </ul>
+      ) : null}
     </div>
   );
 }
@@ -295,7 +310,7 @@ export default function TradingGptPage(): ReactNode {
               case "tool_result":
                 return {
                   ...m,
-                  tools: markToolResultDone(m.tools, ev.tool, ev.ok),
+                  tools: markToolResultDone(m.tools, ev.tool, ev.ok, ev.error),
                 };
               case "widget":
                 return { ...m, widgets: [...m.widgets, ev.widget] };
@@ -523,7 +538,7 @@ export default function TradingGptPage(): ReactNode {
                       </summary>
                       <div className="mt-2.5 space-y-2.5 border-t border-white/10 pt-2.5">
                         {msg.tools.length > 0 ? (
-                          <ToolPillList tools={msg.tools} keyPrefix={`${msg.id}-all`} />
+                          <ToolPillList tools={msg.tools} keyPrefix={`${msg.id}-all`} showErrors />
                         ) : null}
                         {rawBrokerWidgets.map((w, idx) => (
                           <WidgetRenderer key={`${msg.id}-raw-${idx}`} widget={w} />

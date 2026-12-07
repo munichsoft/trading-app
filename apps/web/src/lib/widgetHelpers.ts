@@ -5,6 +5,7 @@ export interface ToolActivityItem {
   source: "research" | "scalable_mcp";
   done: boolean;
   ok?: boolean;
+  error?: string;
 }
 
 export type BrokerDataWidget = Extract<WidgetPayload, { kind: "broker_data" }>;
@@ -58,12 +59,13 @@ export function markToolResultDone(
   tools: readonly ToolActivityItem[],
   toolName: string,
   ok: boolean,
+  error?: string,
 ): ToolActivityItem[] {
   let matched = false;
   return tools.map((t) => {
     if (!matched && t.name === toolName && !t.done) {
       matched = true;
-      return { ...t, done: true, ok };
+      return error ? { ...t, done: true, ok, error } : { ...t, done: true, ok };
     }
     return t;
   });

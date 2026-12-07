@@ -110,7 +110,7 @@ _ALLOWED_READ_NOUNS = frozenset(
     }
 )
 
-_ALLOWED_WRITE_VERBS = frozenset({"add", "create", "remove", "delete", "list", "get"})
+_ALLOWED_WRITE_VERBS = frozenset({"add", "create", "remove", "delete", "list", "get", "set", "update"})
 _ALLOWED_WRITE_TARGETS = frozenset({"alert", "alerts", "watchlist", "watchlists"})
 
 

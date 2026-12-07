@@ -333,3 +333,102 @@ async def test_orchestrator_handles_list_data_envelope_missing_quote_and_turn_co
     assert portfolio_widgets[0]["cash_balance"] == 1000.0
     assert portfolio_widgets[0]["holdings"][0]["valuation"] == 3200.0
 
+
+@pytest.mark.asyncio
+async def test_orchestrator_normalizes_nested_scalable_inventory_quote_tick_and_payments_cash():
+    from trading_gpt.agent.orchestrator import build_portfolio_summary
+
+    summary = build_portfolio_summary(
+        {"valuation": {"valuation": 19541.25, "securitiesValuation": 19541.25, "cryptoValuation": 0.0}},
+        {"payments": {"buyingPower": {"cashBalance": 450.5, "cashAvailableToInvest": 450.5}}},
+        {
+            "items": [
+                {
+                    "name": "Iren",
+                    "isin": "AU0000185993",
+                    "inventory": {"position": {"filled": 20, "pending": 0, "blocked": 0, "fifoPrice": 29.94}},
+                    "portfolioIsinPerformance": {"valuation": 658.80},
+                    "quoteTick": {"midPrice": 32.94},
+                }
+            ]
+        },
+    )
+    assert summary["total_valuation"] == 19541.25
+    assert summary["cash_balance"] == 450.5
+    assert summary["buying_power"] == 450.5
+    h = summary["holdings"][0]
+    assert h["quantity"] == 20.0
+    assert h["fifo_price"] == 29.94
+    assert h["current_quote"] == 32.94
+    assert h["valuation"] == 658.80
+    assert h["unrealized_pnl"] == 60.0
+    assert h["return_pct"] == 10.02
+    assert h["reached_5pct"] is True
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_non_masking_nested_dicts_apply_quote_and_synthesis_fallback():
+    from trading_gpt.agent.orchestrator import apply_quote_to_holding, build_portfolio_summary
+
+    # Top-level non-empty position without filled and cashBalance=0.0 must NOT mask deeper real values
+    summary = build_portfolio_summary(
+        {"valuation": {"total": 3000.0}},
+        {"cashBalance": 0.0, "payments": {"buyingPower": {"cashBalance": 350.0, "cashAvailableToInvest": 350.0}}},
+        {
+            "items": [
+                {
+                    "name": "Nvidia",
+                    "isin": "US67066G1040",
+                    "position": {"blocked": 0},
+                    "inventory": {"position": {"filled": 10, "fifoPrice": 120.0}},
+                    "security": {"quoteTick": {"midPrice": 132.0}},
+                }
+            ]
+        },
+    )
+    assert summary["cash_balance"] == 350.0
+    nvda = summary["holdings"][0]
+    assert nvda["quantity"] == 10.0
+    assert nvda["fifo_price"] == 120.0
+    assert nvda["current_quote"] == 132.0
+    assert nvda["valuation"] == 1320.0
+
+    # apply_quote_to_holding handles quote <= 0, existing valuation, and recalculation
+    unchanged = apply_quote_to_holding(nvda, 0.0)
+    assert unchanged["current_quote"] == 132.0
+    revalued = apply_quote_to_holding({**nvda, "valuation": 0.0, "current_quote": 0.0}, 150.0)
+    assert revalued["valuation"] == 1500.0
+    assert revalued["unrealized_pnl"] == 300.0
+    assert revalued["return_pct"] == 25.0
+    assert revalued["reached_5pct"] is True
+
+    # Failed tool emits tool_result["error"], and max_tool_rounds triggers synthesis fallback cleanly
+    llm = FakeLlmBackend(
+        turns=[
+            LlmResponse(tool_calls=[ToolCallRequest(name="sc_search_securities", arguments={})]),
+            LlmResponse(tool_calls=[], text="Could not find security; please share ISIN."),
+        ]
+    )
+    class _FailSearchBackend:
+        async def list_tools(self) -> list[McpToolSpec]:
+            return [McpToolSpec(name="search_securities", description="Search", input_schema={})]
+
+        async def call_tool(self, name: str, arguments: dict) -> object:
+            raise RuntimeError("Missing portfolio_id")
+
+    broker = ScalableMcpAdapter(mcp_url="https://mcp.scalable.capital/mcp", access_token="tok", backend=_FailSearchBackend())
+    orch = ChatOrchestrator(llm=llm, toolkit=ResearchToolkit(data_provider=FakeMarketProvider()), max_tool_rounds=1)
+    events = [
+        ev
+        async for ev in orch.stream_turn(
+            messages=[ChatMessage(role="user", content="Search Micron")],
+            broker=broker,
+            deep_debate=False,
+        )
+    ]
+    tr = [e for e in events if e["type"] == "tool_result"][0]
+    assert tr["ok"] is False
+    assert "Missing portfolio_id" in tr["error"]
+    tokens = "".join(e["text"] for e in events if e["type"] == "token")
+    assert "please share ISIN" in tokens
+

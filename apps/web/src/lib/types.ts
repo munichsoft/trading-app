@@ -112,7 +112,7 @@ export type WidgetPayload =
 export type StreamEvent =
   | { type: "status"; message: string; stage?: string }
   | { type: "tool_start"; tool: string; source: "research" | "scalable_mcp" }
-  | { type: "tool_result"; tool: string; ok: boolean }
+  | { type: "tool_result"; tool: string; ok: boolean; error?: string }
   | { type: "widget"; widget: WidgetPayload }
   | { type: "token"; text: string }
   | { type: "done" }

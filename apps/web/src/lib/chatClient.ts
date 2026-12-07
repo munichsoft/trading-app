@@ -257,8 +257,12 @@ export function parseStreamEvent(raw: unknown): StreamEvent | null {
       const source = raw["source"] === "scalable_mcp" ? "scalable_mcp" : "research";
       return { type, tool: readString(raw, "tool"), source };
     }
-    case "tool_result":
-      return { type, tool: readString(raw, "tool"), ok: raw["ok"] === true };
+    case "tool_result": {
+      const errMsg = readNullableString(raw, "error");
+      return errMsg
+        ? { type, tool: readString(raw, "tool"), ok: raw["ok"] === true, error: errMsg }
+        : { type, tool: readString(raw, "tool"), ok: raw["ok"] === true };
+    }
     case "widget": {
       const widget = parseWidgetPayload(raw["widget"]);
       return widget ? { type, widget } : null;
@@ -387,9 +391,10 @@ async function requestJson<T>(
   url: string,
   init: RequestInit,
   parser: (raw: Record<string, unknown>) => T | null,
+  fetchImpl: typeof fetch = fetch,
 ): Promise<Result<T>> {
   try {
-    const res = await fetch(url, init);
+    const res = await fetchImpl(url, init);
     if (!res.ok) {
       return { ok: false, error: `HTTP ${res.status}` };
     }
@@ -424,6 +429,11 @@ export async function fetchPortfolioSummary(): Promise<Result<PortfolioSummaryDa
   return requestJson("/api/portfolio", { cache: "no-store" }, (raw) => parsePortfolioSummary(raw));
 }
 
-export async function logoutScalable(): Promise<Result<null>> {
-  return requestJson("/api/auth/scalable/logout", { method: "POST" }, () => null);
+export async function logoutScalable(fetchImpl?: typeof fetch): Promise<Result<boolean>> {
+  return requestJson(
+    "/api/auth/scalable/logout",
+    { method: "POST" },
+    (raw) => (raw["ok"] === true ? true : null),
+    fetchImpl,
+  );
 }

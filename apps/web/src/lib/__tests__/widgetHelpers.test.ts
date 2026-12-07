@@ -85,9 +85,10 @@ describe("widgetHelpers", () => {
       { name: "get_quick_metrics", source: "research", done: false },
     ];
 
-    const step1 = markToolResultDone(initial, "get_portfolio_holdings", false);
+    const step1 = markToolResultDone(initial, "get_portfolio_holdings", false, "Missing portfolio_id");
     expect(step1[0]?.done).toBe(true);
     expect(step1[0]?.ok).toBe(false);
+    expect(step1[0]?.error).toBe("Missing portfolio_id");
     expect(step1[1]?.done).toBe(false);
 
     // Unmatched tool name leaves list unchanged

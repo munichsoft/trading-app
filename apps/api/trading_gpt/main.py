@@ -22,8 +22,10 @@ from trading_gpt.agent.orchestrator import (
     CooldownRateLimiter,
     GeminiLlmBackend,
     LlmBackend,
+    apply_quote_to_holding,
     build_portfolio_summary,
     extract_list_items,
+    extract_quote_price,
     merge_portfolio_summaries,
     pick_str,
 )
@@ -83,16 +85,38 @@ def _extract_portfolio_ids(raw: Any) -> list[str]:
     return ids
 
 
+def _schema_matching_key(tool_spec: McpToolSpec | None, *candidates: str) -> str | None:
+    """Return the first candidate parameter name declared in an MCP tool input schema."""
+    schema = tool_spec.input_schema if tool_spec and isinstance(tool_spec.input_schema, dict) else {}
+    props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+    for key in candidates:
+        if key in props:
+            return key
+    return None
+
+
 def _candidate_portfolio_args(tool_spec: McpToolSpec | None, portfolio_id: str | None) -> list[dict[str, Any]]:
     """Return ordered candidate query argument dicts matching the tool schema parameter name."""
     if not portfolio_id:
         return [{}]
-    schema = tool_spec.input_schema if tool_spec and isinstance(tool_spec.input_schema, dict) else {}
-    props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
-    for key in ("portfolio_id", "portfolioId", "id", "account_id", "accountId"):
-        if key in props:
-            return [{key: portfolio_id}, {}]
+    matched = _schema_matching_key(tool_spec, "portfolio_id", "portfolioId", "id", "account_id", "accountId")
+    if matched:
+        return [{matched: portfolio_id}, {}]
     return [{"portfolio_id": portfolio_id}, {"portfolioId": portfolio_id}, {}]
+
+
+def _candidate_quote_args(
+    tool_spec: McpToolSpec | None,
+    isin: str,
+    portfolio_id: str | None,
+) -> list[dict[str, Any]]:
+    """Return ordered quote argument candidates pairing ISIN with schema-declared portfolio key."""
+    isin_key = _schema_matching_key(tool_spec, "isin", "security_id", "securityId", "id") or "isin"
+    base_args: dict[str, Any] = {isin_key: isin}
+    portfolio_key = _schema_matching_key(tool_spec, "portfolio_id", "portfolioId", "account_id", "accountId")
+    if portfolio_id and portfolio_key:
+        return [{**base_args, portfolio_key: portfolio_id}, base_args]
+    return [base_args]
 
 
 def create_app(
@@ -325,7 +349,47 @@ def create_app(
             raise HTTPException(status_code=401, detail="Scalable Capital session expired. Please reconnect.")
         if errors and success_count == 0:
             raise HTTPException(status_code=502, detail=errors[0].message)
-        return merge_portfolio_summaries(list(summaries))
+
+        merged = merge_portfolio_summaries(list(summaries))
+        quote_tool = next((c for c in ("get_security_quote", "broker_quote", "get_quote") if c in tool_map), None)
+        missing_isins = list(
+            {
+                str(holding["isin"])
+                for holding in merged.get("holdings", [])
+                if holding.get("isin") and float(holding.get("current_quote") or 0.0) <= 0.0
+            }
+        )
+        if quote_tool and missing_isins:
+            quote_spec = tool_map[quote_tool]
+            active_portfolio_id = next(
+                (
+                    pid
+                    for pid, summary in zip(targets, summaries, strict=True)
+                    if pid and (summary.get("holdings") or float(summary.get("total_valuation") or 0.0) > 0)
+                ),
+                portfolio_ids[0] if portfolio_ids else None,
+            )
+
+            async def _fetch_quote(isin_value: str) -> tuple[str, float | None]:
+                for candidate_args in _candidate_quote_args(quote_spec, isin_value, active_portfolio_id):
+                    quote_res = await broker.call_tool(quote_tool, candidate_args)
+                    if isinstance(quote_res, BrokerSuccess):
+                        price = extract_quote_price(quote_res.data)
+                        if price is not None and price > 0:
+                            return isin_value, price
+                return isin_value, None
+
+            quote_pairs = await asyncio.gather(*[_fetch_quote(isin_val) for isin_val in missing_isins])
+            quote_map = {k: v for k, v in quote_pairs if v is not None and v > 0}
+            if quote_map:
+                merged["holdings"] = [
+                    apply_quote_to_holding(holding, quote_map[str(holding.get("isin") or "")])
+                    if float(holding.get("current_quote") or 0.0) <= 0.0 and str(holding.get("isin") or "") in quote_map
+                    else holding
+                    for holding in merged["holdings"]
+                ]
+
+        return merged
 
     @app.post("/api/chat")
     async def chat_stream(body: ChatRequest, request: Request) -> StreamingResponse:

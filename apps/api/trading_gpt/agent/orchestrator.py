@@ -278,6 +278,7 @@ def _build_system_instruction(broker_connected: bool, deep_debate: bool) -> str:
     broker_note = (
         "The user HAS connected their Scalable Capital account via MCP. "
         "Use `sc_*` tools for personal portfolio holdings, cash, transactions, live EUR quotes, news, watchlists, and price alerts. "
+        "When calling `sc_*` tools that inspect holdings, search securities, or create price alerts, call `sc_list_accessible_portfolios` first to get `portfolio_id` and inspect `sc_get_portfolio_holdings` to resolve holding ISINs before retrying searches or creating alerts. "
         "For +5% take-profit targets on holdings, compute `fifo_price * 1.05` (or equivalent purchase price) and present exact EUR/USD figures clearly."
         if broker_connected
         else "The user has NOT connected a Scalable Capital account yet. "
@@ -374,6 +375,139 @@ def extract_list_items(raw: Any, *candidate_keys: str) -> list[Any]:
     return []
 
 
+_QUOTE_PRICE_KEYS = (
+    "quote_mid_price",
+    "quoteMidPrice",
+    "midPrice",
+    "mid_price",
+    "mid",
+    "currentPrice",
+    "current_price",
+    "lastPrice",
+    "last_price",
+    "latestPrice",
+    "latest_price",
+    "price",
+    "quote",
+    "bidPrice",
+    "bid_price",
+)
+
+
+def _dict_at(obj: Any, *path: str) -> dict[str, Any]:
+    """Safely traverse nested dicts by path; return empty dict if absent."""
+    cur = obj
+    for key in path:
+        if not isinstance(cur, dict):
+            return {}
+        cur = cur.get(key)
+    return cur if isinstance(cur, dict) else {}
+
+
+def _nonempty_dicts(*candidates: Any) -> list[dict[str, Any]]:
+    """Return all non-empty dicts preserving order so earlier empty-field stubs don't mask deeper values."""
+    return [cand for cand in candidates if isinstance(cand, dict) and cand]
+
+
+def _pick_float_from(sources: list[dict[str, Any]], *keys: str) -> float | None:
+    """Return the first parseable numeric value matching any candidate key across sources."""
+    for src in sources:
+        parsed = _pick_float(src, *keys)
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _pick_positive_or_first(sources: list[dict[str, Any]], *keys: str) -> float | None:
+    """Return first positive value across sources, falling back to first zero if present."""
+    first_zero: float | None = None
+    for src in sources:
+        for key in keys:
+            if key in src:
+                parsed = _to_float(src[key])
+                if parsed is None:
+                    continue
+                if parsed > 0:
+                    return parsed
+                if first_zero is None:
+                    first_zero = parsed
+    return first_zero
+
+
+def extract_quote_price(raw: Any) -> float | None:
+    """Extract numeric quote mid/last/current price from a Scalable MCP quote payload."""
+    unwrapped = unwrap_mcp_payload(raw)
+    if not isinstance(unwrapped, dict):
+        return _to_float(unwrapped)
+    sources = _nonempty_dicts(
+        unwrapped,
+        _dict_at(unwrapped, "quoteTick"),
+        _dict_at(unwrapped, "quote_tick"),
+        _dict_at(unwrapped, "quote"),
+        _dict_at(unwrapped, "latestQuote"),
+    )
+    return _pick_float_from(sources, *_QUOTE_PRICE_KEYS)
+
+
+def _finalize_holding_metrics(
+    *,
+    name: str,
+    isin: str,
+    qty: float,
+    fifo: float,
+    quote: float,
+    val_opt: float | None,
+    reported_pnl: float = 0.0,
+    reported_pct: float = 0.0,
+) -> dict[str, Any]:
+    """Build normalized holding dict with consistent valuation, P&L, and +5% take-profit target."""
+    has_market_val = val_opt is not None or (quote > 0 and qty > 0)
+    val = val_opt if val_opt is not None else (round(quote * qty, 2) if quote > 0 and qty > 0 else 0.0)
+    resolved_quote = round(val / qty, 4) if quote == 0.0 and qty > 0 and val > 0 else quote
+
+    if has_market_val and fifo > 0 and qty > 0:
+        unrealized_pnl = round(val - (fifo * qty), 2)
+    else:
+        unrealized_pnl = round(reported_pnl, 2)
+
+    if fifo > 0 and resolved_quote > 0:
+        return_pct = round(((resolved_quote - fifo) / fifo) * 100, 2)
+    elif has_market_val and fifo > 0 and qty > 0:
+        return_pct = round(((val - (fifo * qty)) / (fifo * qty)) * 100, 2)
+    else:
+        return_pct = round(reported_pct, 2)
+
+    return {
+        "name": name,
+        "isin": isin,
+        "quantity": qty,
+        "fifo_price": fifo,
+        "current_quote": resolved_quote,
+        "valuation": val,
+        "unrealized_pnl": unrealized_pnl,
+        "return_pct": return_pct,
+        "target_5pct_price": round(fifo * 1.05, 2),
+        "reached_5pct": fifo > 0 and return_pct >= 5.0,
+    }
+
+
+def apply_quote_to_holding(holding: dict[str, Any], quote: float) -> dict[str, Any]:
+    """Return holding updated with live quote and recalculated valuation / P&L / +5% status."""
+    if quote <= 0:
+        return holding
+    existing_val = float(holding.get("valuation") or 0.0)
+    return _finalize_holding_metrics(
+        name=str(holding.get("name") or "Unknown"),
+        isin=str(holding.get("isin") or ""),
+        qty=float(holding.get("quantity") or 0.0),
+        fifo=float(holding.get("fifo_price") or 0.0),
+        quote=quote,
+        val_opt=existing_val if existing_val > 0 else None,
+        reported_pnl=float(holding.get("unrealized_pnl") or 0.0),
+        reported_pct=float(holding.get("return_pct") or 0.0),
+    )
+
+
 def _extract_holdings_list(raw: Any) -> list[dict[str, Any]]:
     """Extract a list of holding dicts from Scalable MCP payloads across known schemas."""
     items = extract_list_items(raw, "items", "holdings", "positions", "securities", "assets", "entries")
@@ -392,41 +526,63 @@ def build_portfolio_summary(
 
     overview_dict = overview if isinstance(overview, dict) else {}
     cash_dict = cash if isinstance(cash, dict) else {}
-    valuation_raw = overview_dict.get("valuation")
-    valuation = valuation_raw if isinstance(valuation_raw, dict) else overview_dict
+    overview_sources = _nonempty_dicts(_dict_at(overview_dict, "valuation"), overview_dict)
 
     total_val = (
-        _pick_float(valuation, "total", "totalValuation", "total_valuation", "totalValue", "total_value")
-        or _pick_float(overview_dict, "totalValuation", "total_valuation", "totalValue", "total")
+        _pick_float_from(
+            overview_sources,
+            "total",
+            "totalValuation",
+            "total_valuation",
+            "totalValue",
+            "total_value",
+            "valuation",
+        )
         or 0.0
     )
     securities_val = (
-        _pick_float(valuation, "securities", "securitiesValuation", "securities_valuation", "securitiesValue")
-        or _pick_float(overview_dict, "securitiesValuation", "securities_valuation")
+        _pick_float_from(overview_sources, "securities", "securitiesValuation", "securities_valuation", "securitiesValue")
         or 0.0
     )
     crypto_val = (
-        _pick_float(valuation, "crypto", "cryptoValuation", "crypto_valuation", "cryptoValue")
-        or _pick_float(overview_dict, "cryptoValuation", "crypto_valuation")
+        _pick_float_from(overview_sources, "crypto", "cryptoValuation", "crypto_valuation", "cryptoValue")
         or 0.0
     )
+
+    cash_sources = _nonempty_dicts(
+        cash_dict,
+        _dict_at(cash_dict, "buyingPower"),
+        _dict_at(cash_dict, "buying_power"),
+        _dict_at(cash_dict, "cash"),
+        _dict_at(cash_dict, "payments", "buyingPower"),
+        _dict_at(cash_dict, "payments", "buying_power"),
+        _dict_at(cash_dict, "withdrawalPower"),
+        _dict_at(cash_dict, "derivativesBuyingPower"),
+    )
     cash_balance = (
-        _pick_float(
-            cash_dict,
+        _pick_positive_or_first(
+            cash_sources,
             "cash_balance",
             "cashBalance",
             "cash",
             "availableCash",
             "available_cash",
+            "cashAvailableToInvest",
+            "cash_available_to_invest",
+            "cashAvailableToInvestWithoutCredit",
             "totalCash",
             "balance",
+            "cashAvailableForWithdrawal",
         )
         or 0.0
     )
-    buying_power_opt = _pick_float(
-        cash_dict,
+    buying_power_opt = _pick_positive_or_first(
+        cash_sources,
         "buying_power",
         "buyingPower",
+        "cashAvailableToInvest",
+        "cash_available_to_invest",
+        "cashAvailableToInvestWithoutCredit",
         "availableToInvest",
         "available_to_invest",
     )
@@ -435,19 +591,61 @@ def build_portfolio_summary(
 
     holdings: list[dict[str, Any]] = []
     for h in items:
-        security = h.get("security") if isinstance(h.get("security"), dict) else h.get("instrument")
-        sec_dict = security if isinstance(security, dict) else {}
+        sec_sources = _nonempty_dicts(_dict_at(h, "security"), _dict_at(h, "instrument"))
+        pos_sources = _nonempty_dicts(
+            h,
+            _dict_at(h, "position"),
+            _dict_at(h, "inventory", "position"),
+            _dict_at(h, "inventory"),
+        )
+        perf_sources = _nonempty_dicts(
+            h,
+            _dict_at(h, "portfolioIsinPerformance"),
+            _dict_at(h, "performance"),
+            _dict_at(h, "position"),
+            _dict_at(h, "inventory", "position"),
+        )
+        sec_tick = _dict_at(sec_sources[0], "quoteTick") if sec_sources else {}
+        quote_sources = _nonempty_dicts(
+            h,
+            _dict_at(h, "quoteTick"),
+            _dict_at(h, "quote_tick"),
+            _dict_at(h, "quote"),
+            _dict_at(h, "latestQuote"),
+            *sec_sources,
+            sec_tick,
+        )
 
         name = (
             pick_str(h, "name", "securityName", "security_name", "title", "symbol")
-            or pick_str(sec_dict, "name", "shortName", "symbol")
+            or (pick_str(sec_sources[0], "name", "shortName", "symbol") if sec_sources else "")
             or "Unknown"
         )
-        isin = pick_str(h, "isin") or pick_str(sec_dict, "isin")
-        qty = _pick_float(h, "quantity", "shares", "units", "filledQuantity", "filled_quantity") or 0.0
+        isin = pick_str(h, "isin") or (pick_str(sec_sources[0], "isin") if sec_sources else "")
+        qty = (
+            _pick_float_from(
+                pos_sources,
+                "quantity",
+                "shares",
+                "units",
+                "filled",
+                "filledQuantity",
+                "filled_quantity",
+                "quantity_filled",
+                "quantityFilled",
+                "quantity_total",
+                "quantityTotal",
+                "available",
+                "settled",
+                "settledQuantity",
+                "numberOfShares",
+                "number_of_shares",
+            )
+            or 0.0
+        )
         fifo = (
-            _pick_float(
-                h,
+            _pick_float_from(
+                pos_sources,
                 "fifo_price",
                 "fifoPrice",
                 "averageBuyPrice",
@@ -456,64 +654,43 @@ def build_portfolio_summary(
                 "buyInPrice",
                 "buy_in_price",
                 "costBasisPerShare",
+                "average_price",
+                "averagePrice",
             )
             or 0.0
         )
-        quote = (
-            _pick_float(
-                h,
-                "quote_mid_price",
-                "quoteMidPrice",
-                "midPrice",
-                "mid_price",
-                "currentPrice",
-                "current_price",
-                "lastPrice",
-                "price",
-                "quote",
-            )
-            or 0.0
-        )
-        val_opt = _pick_float(
-            h,
+        quote = _pick_float_from(quote_sources, *_QUOTE_PRICE_KEYS) or 0.0
+        val_opt = _pick_float_from(
+            perf_sources,
             "valuation",
+            "marketValuation",
+            "market_valuation",
             "marketValue",
             "market_value",
+            "currentValuation",
+            "current_valuation",
+            "currentValue",
+            "current_value",
             "totalValue",
             "total_value",
             "value",
         )
-        has_market_val = val_opt is not None or (quote > 0 and qty > 0)
-        val = val_opt if val_opt is not None else (round(quote * qty, 2) if quote > 0 and qty > 0 else 0.0)
-        if quote == 0.0 and qty > 0 and val > 0:
-            quote = round(val / qty, 4)
+        reported_pnl = (
+            _pick_float_from(perf_sources, "unrealizedPnl", "unrealized_pnl", "pnl", "profitLoss") or 0.0
+        )
+        reported_pct = _pick_float_from(perf_sources, "returnPct", "return_pct", "pnlPercentage") or 0.0
 
-        if has_market_val and fifo > 0 and qty > 0:
-            unrealized_pnl = round(val - (fifo * qty), 2)
-        else:
-            unrealized_pnl = round(_pick_float(h, "unrealizedPnl", "unrealized_pnl", "pnl", "profitLoss") or 0.0, 2)
-
-        if fifo > 0 and quote > 0:
-            return_pct = round(((quote - fifo) / fifo) * 100, 2)
-        elif has_market_val and fifo > 0 and qty > 0:
-            return_pct = round(((val - (fifo * qty)) / (fifo * qty)) * 100, 2)
-        else:
-            return_pct = round(_pick_float(h, "returnPct", "return_pct", "pnlPercentage") or 0.0, 2)
-
-        target_5pct = round(fifo * 1.05, 2)
         holdings.append(
-            {
-                "name": name,
-                "isin": isin,
-                "quantity": qty,
-                "fifo_price": fifo,
-                "current_quote": quote,
-                "valuation": val,
-                "unrealized_pnl": unrealized_pnl,
-                "return_pct": return_pct,
-                "target_5pct_price": target_5pct,
-                "reached_5pct": fifo > 0 and return_pct >= 5.0,
-            }
+            _finalize_holding_metrics(
+                name=name,
+                isin=isin,
+                qty=qty,
+                fifo=fifo,
+                quote=quote,
+                val_opt=val_opt,
+                reported_pnl=reported_pnl,
+                reported_pct=reported_pct,
+            )
         )
 
     return {
@@ -559,7 +736,7 @@ class ChatOrchestrator:
         llm: LlmBackend,
         toolkit: ResearchToolkit,
         rate_limiter: CooldownRateLimiter | None = None,
-        max_tool_rounds: int = 5,
+        max_tool_rounds: int = 8,
     ) -> None:
         self._llm = llm
         self._toolkit = toolkit
@@ -664,14 +841,30 @@ class ChatOrchestrator:
                         )
 
                     ok = "error" not in tool_out
-                    yield {"type": "tool_result", "tool": call.name, "ok": ok}
+                    result_ev: dict[str, Any] = {"type": "tool_result", "tool": call.name, "ok": ok}
+                    if not ok:
+                        result_ev["error"] = str(tool_out["error"])
+                    yield result_ev
                     if widget is not None:
                         yield {"type": "widget", "widget": widget}
                     results.append(ToolResultRecord(name=call.name, response=tool_out))
 
                 history.append(ConversationTurnItem(kind="tool_results", tool_results=results))
             else:
-                final_text = "Reached maximum tool execution rounds. Please narrow your request."
+                yield {"type": "status", "message": "Summarizing gathered results..."}
+                synthesis_history = [
+                    *history,
+                    ConversationTurnItem(
+                        kind="message",
+                        role="user",
+                        text="Provide a concise final summary based on the tool outputs and any errors above without calling additional tools.",
+                    ),
+                ]
+                try:
+                    synth = await self._llm.generate(synthesis_history, tool_specs, system_instruction)
+                    final_text = synth.text or "Reached maximum tool execution rounds. Please narrow your request."
+                except Exception:
+                    final_text = "Reached maximum tool execution rounds. Please narrow your request."
         except Exception as exc:
             yield {"type": "error", "code": "llm_error", "message": str(exc)}
             return

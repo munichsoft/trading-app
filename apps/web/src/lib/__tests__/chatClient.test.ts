@@ -13,17 +13,24 @@ describe("parseSseLines", () => {
       'data: {"type":"widget","widget":{"kind":"stock_metrics","metrics":{"ticker":"NVDA","name":"Nvidia","currency":"USD","price":140,"pe_forward":30,"pe_trailing":45,"peg":1.1,"target_mean":175,"target_high":200,"target_low":120,"recommendation":"BUY","next_earnings_date":"2026-05-20","rsi_14":58,"sma_50":135,"sma_200":120,"high_52w":150,"low_52w":90,"trend":"Strong Bullish","trend_code":"strong_bullish"}}}',
       "",
       'data: {"type":"token","text":"Nvidia looks strong."}',
+      'data: {"type":"tool_result","tool":"sc_search_securities","ok":false,"error":"Missing portfolio_id"}',
       "data: {bad-json",
       'data: {"type":"done"}',
       "",
     ].join("\n");
 
     const parsed = parseSseLines(raw);
-    expect(parsed).toHaveLength(4);
+    expect(parsed).toHaveLength(5);
     expect(parsed[0]).toEqual({ type: "status", message: "Reasoning with Gemini..." });
     expect(parsed[1]?.type).toBe("widget");
     expect(parsed[2]).toEqual({ type: "token", text: "Nvidia looks strong." });
-    expect(parsed[3]).toEqual({ type: "done" });
+    expect(parsed[3]).toEqual({
+      type: "tool_result",
+      tool: "sc_search_securities",
+      ok: false,
+      error: "Missing portfolio_id",
+    });
+    expect(parsed[4]).toEqual({ type: "done" });
   });
 });
 
@@ -114,5 +121,25 @@ describe("streamChatTurn", () => {
       { type: "token", text: "Partial" },
       { type: "error", code: "stream_error", message: "Connection reset" },
     ]);
+  });
+});
+
+describe("logoutScalable", () => {
+  it("returns ok=true when backend responds with { ok: true } and errors otherwise", async () => {
+    const { logoutScalable } = await import("../chatClient");
+    const okFetch: typeof fetch = async () =>
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    const badFetch: typeof fetch = async () =>
+      new Response(JSON.stringify({ ok: false }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+
+    expect(await logoutScalable(okFetch)).toEqual({ ok: true, data: true });
+    const badRes = await logoutScalable(badFetch);
+    expect(badRes.ok).toBe(false);
   });
 });
