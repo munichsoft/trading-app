@@ -6,12 +6,13 @@ import json
 import secrets
 import time
 from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass
 from typing import Any, Literal
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlparse
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from trading_gpt.agent.orchestrator import (
@@ -45,6 +46,7 @@ from trading_gpt.tools.research import ResearchToolkit
 
 SESSION_COOKIE_NAME = "tg_session"
 VISITOR_COOKIE_NAME = "tg_visitor"
+LOOPBACK_MANUAL_REDIRECT_URI = "http://localhost:34917/callback"
 
 
 class ChatMessageIn(BaseModel):
@@ -63,6 +65,34 @@ class WatchlistAddRequest(BaseModel):
     name: str = Field(default="", max_length=120)
     exchange: str = Field(default="", max_length=40)
     isin: str = Field(default="", max_length=24)
+
+
+class ManualScalableCompleteRequest(BaseModel):
+    callback_url: str = Field(min_length=4, max_length=4096)
+
+
+@dataclass(frozen=True, slots=True)
+class ManualCallbackParams:
+    code: str | None = None
+    state: str | None = None
+    error: str | None = None
+
+
+def _parse_manual_oauth_callback(raw_input: str) -> ManualCallbackParams:
+    trimmed = raw_input.strip()
+    if not trimmed:
+        return ManualCallbackParams()
+    parsed = urlparse(trimmed)
+    query_str = parsed.query if parsed.query else trimmed.lstrip("?")
+    params = parse_qs(query_str)
+    code = (params.get("code") or [None])[0]
+    state = (params.get("state") or [None])[0]
+    error = (params.get("error_description") or params.get("error") or [None])[0]
+    return ManualCallbackParams(
+        code=code.strip() if code else None,
+        state=state.strip() if state else None,
+        error=error.strip() if error else None,
+    )
 
 
 def _extract_client_ip(request: Request) -> str:
@@ -173,24 +203,25 @@ def create_app(
             "expires_at": tokens.expires_at if tokens else None,
         }
 
-    @app.get("/api/auth/scalable/login")
-    async def scalable_login() -> RedirectResponse:
+    def _attach_session_cookie(resp: Response, cookie_val: str) -> None:
+        resp.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=cookie_val,
+            httponly=True,
+            samesite="lax",
+            secure=cookie_secure,
+            path="/",
+            max_age=7 * 24 * 3600,
+        )
+
+    async def _start_pkce_auth(redirect_uri: str) -> str:
         state = secrets.token_urlsafe(32)
         verifier = generate_pkce_verifier()
-        redirect_uri = cfg.scalable_redirect_uri
-        try:
-            auth_url = await oauth.create_authorization_url(
-                redirect_uri=redirect_uri,
-                state=state,
-                code_verifier=verifier,
-            )
-        except OAuthError as exc:
-            err = quote(str(exc))
-            return RedirectResponse(
-                url=f"{cfg.public_app_url.rstrip('/')}/?auth_error={err}",
-                status_code=302,
-            )
-
+        auth_url = await oauth.create_authorization_url(
+            redirect_uri=redirect_uri,
+            state=state,
+            code_verifier=verifier,
+        )
         store.save_pending_auth(
             PendingAuthState(
                 state=state,
@@ -199,7 +230,59 @@ def create_app(
                 created_at=time.time(),
             )
         )
+        return auth_url
+
+    @app.get("/api/auth/scalable/login")
+    async def scalable_login() -> RedirectResponse:
+        app_base = cfg.public_app_url.rstrip("/")
+        try:
+            auth_url = await _start_pkce_auth(cfg.scalable_redirect_uri)
+        except OAuthError as exc:
+            if "allowlist" in str(exc).lower():
+                return RedirectResponse(url=f"{app_base}/?manual_connect=1", status_code=302)
+            return RedirectResponse(url=f"{app_base}/?auth_error={quote(str(exc))}", status_code=302)
         return RedirectResponse(url=auth_url, status_code=302)
+
+    @app.post("/api/auth/scalable/manual/start")
+    async def scalable_manual_start() -> dict[str, str]:
+        try:
+            auth_url = await _start_pkce_auth(LOOPBACK_MANUAL_REDIRECT_URI)
+        except OAuthError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return {
+            "authorize_url": auth_url,
+            "redirect_uri": LOOPBACK_MANUAL_REDIRECT_URI,
+        }
+
+    async def _complete_oauth_session(code: str, state: str) -> tuple[str, OAuthTokens]:
+        pending = store.consume_pending_auth(state)
+        if pending is None:
+            raise OAuthError("OAuth state expired or invalid.")
+        tokens = await oauth.exchange_code(
+            code=code,
+            redirect_uri=pending.redirect_uri,
+            code_verifier=pending.code_verifier,
+        )
+        return store.create_session(tokens), tokens
+
+    @app.post("/api/auth/scalable/manual/complete")
+    async def scalable_manual_complete(body: ManualScalableCompleteRequest) -> JSONResponse:
+        cb = _parse_manual_oauth_callback(body.callback_url)
+        if cb.error:
+            raise HTTPException(status_code=400, detail=cb.error)
+        if not cb.code or not cb.state:
+            raise HTTPException(
+                status_code=422,
+                detail="Paste the full browser redirect URL containing both code=... and state=...",
+            )
+        try:
+            cookie_val, tokens = await _complete_oauth_session(cb.code, cb.state)
+        except OAuthError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        resp = JSONResponse({"connected": True, "expires_at": tokens.expires_at})
+        _attach_session_cookie(resp, cookie_val)
+        return resp
 
     @app.get("/api/auth/scalable/callback")
     async def scalable_callback(
@@ -217,37 +300,16 @@ def create_app(
                 url=f"{app_base}/?auth_error={quote('Missing OAuth code or state')}",
                 status_code=302,
             )
-
-        pending = store.consume_pending_auth(state)
-        if pending is None:
-            return RedirectResponse(
-                url=f"{app_base}/?auth_error={quote('OAuth state expired or invalid')}",
-                status_code=302,
-            )
-
         try:
-            tokens = await oauth.exchange_code(
-                code=code,
-                redirect_uri=pending.redirect_uri,
-                code_verifier=pending.code_verifier,
-            )
+            cookie_val, _tokens = await _complete_oauth_session(code, state)
         except OAuthError as exc:
             return RedirectResponse(
                 url=f"{app_base}/?auth_error={quote(str(exc))}",
                 status_code=302,
             )
 
-        cookie_val = store.create_session(tokens)
         resp = RedirectResponse(url=f"{app_base}/?connected=1", status_code=302)
-        resp.set_cookie(
-            key=SESSION_COOKIE_NAME,
-            value=cookie_val,
-            httponly=True,
-            samesite="lax",
-            secure=cookie_secure,
-            path="/",
-            max_age=7 * 24 * 3600,
-        )
+        _attach_session_cookie(resp, cookie_val)
         return resp
 
     @app.post("/api/auth/scalable/logout")

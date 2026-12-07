@@ -23,6 +23,7 @@ import {
   User,
 } from "lucide-react";
 
+import { ManualScalableModal } from "@/components/ManualScalableModal";
 import { MarkdownContent } from "@/components/MarkdownContent";
 import { StockSearchBar } from "@/components/StockSearchBar";
 import { WatchlistNewsPanel } from "@/components/WatchlistNewsPanel";
@@ -188,6 +189,7 @@ export default function TradingGptPage(): ReactNode {
   );
   const abortRef = useRef<AbortController | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
+  const [manualConnectOpen, setManualConnectOpen] = useState<boolean>(false);
 
   function handleSelectCurrency(next: DisplayCurrency): void {
     setDisplayCurrency(next);
@@ -246,10 +248,15 @@ export default function TradingGptPage(): ReactNode {
 
     const params = new URLSearchParams(window.location.search);
     const authErr = params.get("auth_error");
-    if (authErr) {
+    const manualConnect = params.get("manual_connect") === "1";
+    const isAllowlistAuthError =
+      Boolean(authErr) && authErr?.toLowerCase().includes("allowlist") === true;
+    if (manualConnect || isAllowlistAuthError) {
+      setManualConnectOpen(true);
+    } else if (authErr) {
       setBannerError(`Scalable Capital connection failed: ${authErr}`);
     }
-    if (params.has("connected") || params.has("auth_error")) {
+    if (params.has("connected") || params.has("auth_error") || params.has("manual_connect")) {
       window.history.replaceState({}, "", "/");
     }
 
@@ -650,6 +657,15 @@ export default function TradingGptPage(): ReactNode {
           )}
         </div>
       </header>
+
+      <ManualScalableModal
+        open={manualConnectOpen}
+        onClose={() => setManualConnectOpen(false)}
+        onConnected={(status) => {
+          setAuthStatus(status);
+          setBannerError(null);
+        }}
+      />
 
       {needsCurrencyChoice ? (
         <div className="mb-3 flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-400/35 bg-sky-500/10 px-4 py-2.5 text-xs text-sky-100">

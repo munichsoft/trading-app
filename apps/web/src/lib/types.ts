@@ -179,3 +179,8 @@ export interface FxRateResponse {
   rates_per_eur?: Record<string, number>;
 }
 
+export interface ManualScalableStartResponse {
+  authorize_url: string;
+  redirect_uri: string;
+}
+

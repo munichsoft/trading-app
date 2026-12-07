@@ -4,6 +4,7 @@ import type {
   DisplayCurrency,
   FxRateResponse,
   HealthStatus,
+  ManualScalableStartResponse,
   NewsArticleItem,
   PortfolioHolding,
   PortfolioSummaryData,
@@ -396,6 +397,31 @@ export async function* streamChatTurn(
   }
 }
 
+async function readHttpError(res: Response): Promise<string> {
+  try {
+    const raw: unknown = await res.json();
+    if (isRecord(raw)) {
+      const detail = readString(raw, "detail");
+      if (detail) {
+        return detail;
+      }
+    }
+  } catch {
+    // Fall back to status code when error body is absent or non-JSON.
+  }
+  return `HTTP ${res.status}`;
+}
+
+function parseScalableStatus(raw: Record<string, unknown>, strict = false): ScalableStatus | null {
+  if (strict && typeof raw["connected"] !== "boolean") {
+    return null;
+  }
+  return {
+    connected: raw["connected"] === true,
+    expires_at: readNullableNumber(raw, "expires_at"),
+  };
+}
+
 async function requestJson<T>(
   url: string,
   init: RequestInit,
@@ -405,7 +431,7 @@ async function requestJson<T>(
   try {
     const res = await fetchImpl(url, init);
     if (!res.ok) {
-      return { ok: false, error: `HTTP ${res.status}` };
+      return { ok: false, error: await readHttpError(res) };
     }
     const raw: unknown = await res.json();
     if (!isRecord(raw)) {
@@ -419,10 +445,9 @@ async function requestJson<T>(
 }
 
 export async function fetchScalableStatus(): Promise<Result<ScalableStatus>> {
-  return requestJson("/api/auth/scalable/status", { cache: "no-store" }, (raw) => ({
-    connected: raw["connected"] === true,
-    expires_at: readNullableNumber(raw, "expires_at"),
-  }));
+  return requestJson("/api/auth/scalable/status", { cache: "no-store" }, (raw) =>
+    parseScalableStatus(raw),
+  );
 }
 
 export async function fetchHealthStatus(): Promise<Result<HealthStatus>> {
@@ -672,4 +697,39 @@ export async function fetchFxRate(
     fetchImpl,
   );
 }
+
+export async function startManualScalableAuth(
+  fetchImpl?: typeof fetch,
+): Promise<Result<ManualScalableStartResponse>> {
+  return requestJson(
+    "/api/auth/scalable/manual/start",
+    { method: "POST" },
+    (raw) => {
+      const authorizeUrl = readString(raw, "authorize_url");
+      const redirectUri = readString(raw, "redirect_uri");
+      if (!authorizeUrl || !redirectUri) {
+        return null;
+      }
+      return { authorize_url: authorizeUrl, redirect_uri: redirectUri };
+    },
+    fetchImpl,
+  );
+}
+
+export async function completeManualScalableAuth(
+  callbackUrl: string,
+  fetchImpl?: typeof fetch,
+): Promise<Result<ScalableStatus>> {
+  return requestJson(
+    "/api/auth/scalable/manual/complete",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ callback_url: callbackUrl.trim() }),
+    },
+    (raw) => parseScalableStatus(raw, true),
+    fetchImpl,
+  );
+}
+
 

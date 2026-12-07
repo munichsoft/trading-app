@@ -13,6 +13,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
+from urllib.parse import quote as url_quote
 
 import yfinance as yf
 
@@ -219,18 +220,155 @@ def _extract_live_quote_from_info(info: dict[str, Any]) -> tuple[float | None, f
     return reg_price, reg_prev, reg_pct
 
 
+def _fetch_yahoo_json(url: str) -> dict[str, Any]:
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; TradingGPT/0.1)"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _fetch_yahoo_chart_json(
+    clean_ticker: str,
+    interval: str,
+    range_str: str,
+    *,
+    include_pre_post: bool = False,
+    fetch_json: Callable[[str], dict[str, Any]] = _fetch_yahoo_json,
+) -> dict[str, Any]:
+    flag = "&includePrePost=true" if include_pre_post else ""
+    url = (
+        f"https://query1.finance.yahoo.com/v8/finance/chart/{url_quote(clean_ticker)}"
+        f"?interval={interval}&range={range_str}{flag}"
+    )
+    return fetch_json(url)
+
+
+def _fetch_yahoo_search_json(
+    query: str,
+    quotes_count: int,
+    news_count: int,
+    *,
+    fetch_json: Callable[[str], dict[str, Any]] = _fetch_yahoo_json,
+) -> dict[str, Any]:
+    url = (
+        f"https://query1.finance.yahoo.com/v1/finance/search?q={url_quote(query)}"
+        f"&quotesCount={quotes_count}&newsCount={news_count}"
+    )
+    return fetch_json(url)
+
+
+def _has_extended_session_bar(periods: Any, now: float, last_ts: float | None) -> bool:
+    if not isinstance(periods, dict) or last_ts is None:
+        return False
+    pre = periods.get("pre")
+    if isinstance(pre, dict):
+        pre_start = _opt_float(pre.get("start"))
+        pre_end = _opt_float(pre.get("end"))
+        if pre_start is not None and pre_end is not None and pre_start <= now < pre_end:
+            return last_ts >= pre_start
+
+    post = periods.get("post")
+    if isinstance(post, dict):
+        post_start = _opt_float(post.get("start"))
+        if post_start is not None and now >= post_start:
+            return last_ts >= post_start
+    return False
+
+
+def _parse_yahoo_chart_payload(
+    clean_ticker: str,
+    payload: dict[str, Any],
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    chart = payload.get("chart")
+    results = chart.get("result") if isinstance(chart, dict) else None
+    if not isinstance(results, list) or not results or not isinstance(results[0], dict):
+        return {}
+    entry = results[0]
+    meta = entry.get("meta") if isinstance(entry.get("meta"), dict) else {}
+    indicators = entry.get("indicators") if isinstance(entry.get("indicators"), dict) else {}
+    quotes_list = indicators.get("quote") if isinstance(indicators.get("quote"), list) else []
+    first_quote = quotes_list[0] if quotes_list and isinstance(quotes_list[0], dict) else {}
+    raw_closes = first_quote.get("close", [])
+    raw_timestamps = entry.get("timestamp")
+    timestamps = raw_timestamps if isinstance(raw_timestamps, list) else []
+
+    closes: list[float] = []
+    last_ts: float | None = None
+    for idx, raw_val in enumerate(raw_closes):
+        val = _opt_float(raw_val)
+        if val is None:
+            continue
+        closes.append(val)
+        last_ts = _opt_float(timestamps[idx]) if idx < len(timestamps) else None
+
+    reg_price = _opt_float(meta.get("regularMarketPrice"))
+    chart_prev = _opt_float(meta.get("chartPreviousClose") or meta.get("previousClose"))
+    now = now_ts if now_ts is not None else time.time()
+
+    if closes and _has_extended_session_bar(meta.get("currentTradingPeriod"), now, last_ts):
+        price: float | None = closes[-1]
+        prev_close = reg_price or chart_prev
+    else:
+        price = reg_price if reg_price is not None else (closes[-1] if closes else None)
+        prev_close = chart_prev
+
+    return {
+        "ticker": clean_ticker,
+        "name": str(meta.get("shortName") or meta.get("longName") or clean_ticker),
+        "exchange": str(meta.get("exchangeName") or ""),
+        "currency": str(meta.get("currency") or "USD"),
+        "price": price,
+        "previous_close": prev_close,
+        "closes": closes,
+    }
+
+
 class LiveMarketDataProvider:
-    """Real yfinance + open.er-api + SEC EDGAR data provider."""
+    """Real yfinance + cookie-less Yahoo Chart/Search + open.er-api + SEC EDGAR data provider."""
 
     _SEC_HEADERS = {"User-Agent": "TradingGPT/0.1 (research@munichsoft.dev)"}
+
+    def __init__(self, json_fetcher: Callable[[str], dict[str, Any]] | None = None) -> None:
+        self._fetch_json = json_fetcher or _fetch_yahoo_json
+
+    @staticmethod
+    def _series_closes(hist: Any) -> list[float]:
+        if hist is None or getattr(hist, "empty", True):
+            return []
+        return [float(x) for x in hist["Close"].dropna().tolist()]
 
     def fetch_ticker_snapshot(self, ticker: str) -> dict[str, Any]:
         clean = ticker.upper().strip()
         tk = yf.Ticker(clean)
-        info = tk.info or {}
-        hist = tk.history(period="1y")
-        closes = [float(x) for x in hist["Close"].dropna().tolist()] if not hist.empty else []
+        info: dict[str, Any] = {}
+        try:
+            raw_info = tk.info
+            if isinstance(raw_info, dict):
+                info = raw_info
+        except Exception:
+            info = {}
+
+        try:
+            closes = self._series_closes(tk.history(period="1y"))
+        except Exception:
+            closes = []
+
         live_price, _prev, _pct = _extract_live_quote_from_info(info)
+        chart_1y: dict[str, Any] = {}
+        if live_price is None or not closes:
+            chart_1y = _parse_yahoo_chart_payload(
+                clean,
+                _fetch_yahoo_chart_json(clean, "1d", "1y", fetch_json=self._fetch_json),
+            )
+            if not closes and chart_1y.get("closes"):
+                closes = list(chart_1y["closes"])
+            if live_price is None:
+                live_price = self.fetch_quote_brief(clean).get("price")
+
         current_price = float(live_price or (closes[-1] if closes else 0.0))
 
         next_earnings: str | None = None
@@ -246,8 +384,8 @@ class LiveMarketDataProvider:
 
         return {
             "ticker": clean,
-            "name": str(info.get("shortName") or info.get("longName") or clean),
-            "currency": str(info.get("currency") or "USD"),
+            "name": str(info.get("shortName") or info.get("longName") or chart_1y.get("name") or clean),
+            "currency": str(info.get("currency") or chart_1y.get("currency") or "USD"),
             "price": current_price,
             "pe_forward": info.get("forwardPE"),
             "pe_trailing": info.get("trailingPE"),
@@ -355,8 +493,17 @@ class LiveMarketDataProvider:
             quotes = list(getattr(search, "quotes", []) or [])
         except Exception:
             quotes = []
+        if not quotes:
+            search_json = _fetch_yahoo_search_json(
+                clean,
+                quotes_count=max(limit, 8),
+                news_count=0,
+                fetch_json=self._fetch_json,
+            )
+            raw_q = search_json.get("quotes")
+            if isinstance(raw_q, list):
+                quotes = list(raw_q)
         if not quotes and len(clean) <= 10 and " " not in clean:
-            # Fallback to direct ticker check when yfinance Search yields nothing
             brief = self.fetch_quote_brief(clean)
             if brief.get("price") is not None:
                 return [
@@ -371,6 +518,19 @@ class LiveMarketDataProvider:
 
     def fetch_quote_brief(self, ticker: str) -> dict[str, Any]:
         clean = ticker.upper().strip()
+        chart_brief = _parse_yahoo_chart_payload(
+            clean,
+            _fetch_yahoo_chart_json(
+                clean,
+                "5m",
+                "1d",
+                include_pre_post=True,
+                fetch_json=self._fetch_json,
+            ),
+        )
+        if chart_brief.get("price") is not None:
+            return {k: v for k, v in chart_brief.items() if k != "closes"} | {"change_pct": None}
+
         tk = yf.Ticker(clean)
         price: float | None = None
         prev_close: float | None = None
@@ -387,20 +547,6 @@ class LiveMarketDataProvider:
             price, prev_close, explicit_pct = _extract_live_quote_from_info(info)
         except Exception:
             pass
-
-        if price is None or not exchange:
-            try:
-                fast = tk.fast_info
-                if price is None:
-                    price = _opt_float(fast.get("lastPrice") or fast.get("last_price"))
-                if prev_close is None:
-                    prev_close = _opt_float(fast.get("previousClose") or fast.get("previous_close"))
-                if fast.get("currency") and currency == "USD":
-                    currency = str(fast.get("currency"))
-                if fast.get("exchange") and not exchange:
-                    exchange = str(fast.get("exchange"))
-            except Exception:
-                pass
 
         if price is None:
             closes = self._read_recent_closes(tk)
@@ -421,10 +567,7 @@ class LiveMarketDataProvider:
 
     def _read_recent_closes(self, ticker_obj: Any) -> list[float]:
         try:
-            hist = ticker_obj.history(period="5d")
-            if hist.empty:
-                return []
-            return [float(x) for x in hist["Close"].dropna().tolist()]
+            return self._series_closes(ticker_obj.history(period="5d"))
         except Exception:
             return []
 
@@ -434,9 +577,18 @@ class LiveMarketDataProvider:
             return []
         try:
             items = yf.Ticker(clean).news or []
-            return list(items)[:limit]
+            if items:
+                return list(items)[:limit]
         except Exception:
-            return []
+            pass
+        search_json = _fetch_yahoo_search_json(
+            clean,
+            quotes_count=0,
+            news_count=limit,
+            fetch_json=self._fetch_json,
+        )
+        raw_news = search_json.get("news")
+        return list(raw_news)[:limit] if isinstance(raw_news, list) else []
 
 
 class LiveTradingAgentsDebateRunner:
@@ -908,6 +1060,10 @@ def _normalize_news_article(ticker: str, raw: Any) -> tuple[float, dict[str, Any
         return None
     summary = str(content.get("summary") or content.get("description") or "").strip()
     pub_date = str(content.get("pubDate") or content.get("displayTime") or "").strip()
+    if not pub_date:
+        epoch_ts = _opt_float(content.get("providerPublishTime"))
+        if epoch_ts is not None and epoch_ts > 0:
+            pub_date = datetime.fromtimestamp(epoch_ts, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     provider_obj = content.get("provider")
     publisher = (
@@ -927,7 +1083,7 @@ def _normalize_news_article(ticker: str, raw: Any) -> tuple[float, dict[str, Any
 
     importance, category_tag = _classify_news_importance(title, summary)
     article = {
-        "id": str(raw.get("id") or content.get("id") or url or title),
+        "id": str(raw.get("id") or raw.get("uuid") or content.get("id") or url or title),
         "tickers": [ticker],
         "title": title,
         "summary": summary,

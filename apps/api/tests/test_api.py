@@ -671,3 +671,99 @@ def test_create_app_works_for_non_editable_install_and_custom_session_db_path(tm
     cwd_settings = Settings(GEMINI_API_KEY="fake-key", SESSION_SECRET="test-secret-render-3")
     assert cwd_settings.resolved_session_db_path == tmp_path / "apps" / "api" / ".sessions.db"
     assert create_app(settings=cwd_settings, llm_backend=FakeLlm()) is not None
+
+
+@pytest.mark.asyncio
+async def test_manual_loopback_pkce_flow_for_non_allowlisted_web_origin(tmp_path):
+    def strict_dcr_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/register"):
+            body = json.loads(request.content.decode("utf-8"))
+            redir = (body.get("redirect_uris") or [""])[0]
+            if redir.startswith("https://"):
+                return httpx.Response(
+                    400,
+                    json={
+                        "error": "invalid_redirect_uri",
+                        "error_description": "Web clients may only register exact redirect URIs from the approved SaaS allowlist.",
+                    },
+                )
+            return httpx.Response(201, json={"client_id": "cid_loopback"})
+        return _mock_oauth_transport().handle_request(request)
+
+    settings = Settings(
+        GEMINI_API_KEY="fake-key",
+        SESSION_SECRET="test-session-manual-oauth",
+        PUBLIC_APP_URL="https://my-app.vercel.app",
+    )
+    oauth = ScalableOAuthClient(http_client=httpx.AsyncClient(transport=httpx.MockTransport(strict_dcr_handler)))
+    store = SessionStore(secret_key=settings.session_secret, db_path=tmp_path / "sessions_manual.db")
+    toolkit = ResearchToolkit(data_provider=FakeMarketProvider(), gemini_api_key="fake-key")
+
+    app = create_app(
+        settings=settings,
+        session_store=store,
+        oauth_client=oauth,
+        toolkit=toolkit,
+        llm_backend=FakeLlm(),
+        mcp_backend_factory=lambda token: FakeMcpBackend(),
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="https://testserver") as client:
+        # 1. Direct /login hits SaaS allowlist error -> gracefully redirects to ?manual_connect=1
+        login_res = await client.get("/api/auth/scalable/login", follow_redirects=False)
+        assert login_res.status_code == 302
+        assert login_res.headers["location"] == "https://my-app.vercel.app/?manual_connect=1"
+
+        # 2. Manual start generates real Scalable authorize URL using loopback callback
+        start_res = await client.post("/api/auth/scalable/manual/start")
+        assert start_res.status_code == 200
+        start_json = start_res.json()
+        assert start_json["redirect_uri"] == "http://localhost:34917/callback"
+        from urllib.parse import parse_qs, urlparse
+
+        parsed_auth = urlparse(start_json["authorize_url"])
+        state = parse_qs(parsed_auth.query)["state"][0]
+
+        # 3. Completing without state returns clean 422
+        bad_complete = await client.post("/api/auth/scalable/manual/complete", json={"callback_url": "only-code"})
+        assert bad_complete.status_code == 422
+
+        # 3b. OAuth error query or expired/unknown state returns 400
+        err_complete = await client.post(
+            "/api/auth/scalable/manual/complete",
+            json={"callback_url": "http://localhost:34917/callback?error=access_denied"},
+        )
+        assert err_complete.status_code == 400
+        assert "access_denied" in err_complete.json()["detail"]
+
+        expired_complete = await client.post(
+            "/api/auth/scalable/manual/complete",
+            json={"callback_url": "/callback?code=c_manual&state=expired-state-xyz"},
+        )
+        assert expired_complete.status_code == 400
+        assert "expired" in expired_complete.json()["detail"].lower()
+
+        # 4. Completing with full localhost URL (and scheme-less /callback?...) establishes HttpOnly+Secure session cookie
+        start_res2 = await client.post("/api/auth/scalable/manual/start")
+        assert start_res2.status_code == 200
+        state2 = parse_qs(urlparse(start_res2.json()["authorize_url"]).query)["state"][0]
+
+        ok_scheme_less = await client.post(
+            "/api/auth/scalable/manual/complete",
+            json={"callback_url": f"/callback?code=c_manual&state={state}"},
+        )
+        assert ok_scheme_less.status_code == 200
+
+        ok_complete = await client.post(
+            "/api/auth/scalable/manual/complete",
+            json={"callback_url": f"http://localhost:34917/callback?code=c_manual&state={state2}"},
+        )
+        assert ok_complete.status_code == 200
+        assert ok_complete.json()["connected"] is True
+        set_cookie = ok_complete.headers.get("set-cookie", "").lower()
+        assert "tg_session=" in set_cookie
+        assert "httponly" in set_cookie
+        assert "secure" in set_cookie
+        assert (await client.get("/api/auth/scalable/status")).json()["connected"] is True
+        assert (await client.get("/api/portfolio")).status_code == 200

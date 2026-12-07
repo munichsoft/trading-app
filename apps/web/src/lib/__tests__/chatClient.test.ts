@@ -236,4 +236,49 @@ describe("watchlist, search, and news client helpers", () => {
     expect(events).toEqual(["done"]);
     expect(seenBody).toContain('"preferred_currency":"EUR"');
   });
+
+  it("handles startManualScalableAuth and completeManualScalableAuth payloads strictly", async () => {
+    const { startManualScalableAuth, completeManualScalableAuth } = await import("../chatClient");
+
+    const startFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          authorize_url: "https://mcp.scalable.capital/authorize?state=s1",
+          redirect_uri: "http://localhost:34917/callback",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    const sRes = await startManualScalableAuth(startFetch);
+    expect(sRes.ok).toBe(true);
+    if (sRes.ok) {
+      expect(sRes.data.authorize_url).toContain("mcp.scalable.capital/authorize");
+      expect(sRes.data.redirect_uri).toBe("http://localhost:34917/callback");
+    }
+
+    const completeFetch: typeof fetch = async () =>
+      new Response(JSON.stringify({ connected: true, expires_at: 1999999999 }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    const cRes = await completeManualScalableAuth(
+      "http://localhost:34917/callback?code=c1&state=s1",
+      completeFetch,
+    );
+    expect(cRes.ok).toBe(true);
+    if (cRes.ok) {
+      expect(cRes.data.connected).toBe(true);
+      expect(cRes.data.expires_at).toBe(1999999999);
+    }
+
+    const errFetch: typeof fetch = async () =>
+      new Response(JSON.stringify({ detail: "OAuth state expired or invalid." }), {
+        status: 400,
+        headers: { "Content-Type": "application/json" },
+      });
+    const errRes = await completeManualScalableAuth(
+      "http://localhost:34917/callback?code=c1&state=expired",
+      errFetch,
+    );
+    expect(errRes).toEqual({ ok: false, error: "OAuth state expired or invalid." });
+  });
 });

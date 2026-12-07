@@ -288,3 +288,189 @@ async def test_live_premarket_change_and_exchange_priority():
     quotes = await toolkit.get_watchlist_quotes([{"ticker": "NVDA", "name": "NVIDIA"}])
     assert quotes[0]["price"] == 131.15
     assert quotes[0]["change_pct"] == -5.52
+
+
+def test_yahoo_chart_payload_parsing_and_search_news_epoch():
+    from trading_gpt.tools.research import _normalize_news_article, _parse_yahoo_chart_payload
+
+    chart_payload = {
+        "chart": {
+            "result": [
+                {
+                    "meta": {
+                        "symbol": "NVDA",
+                        "shortName": "NVIDIA Corporation",
+                        "currency": "USD",
+                        "exchangeName": "NMS",
+                        "regularMarketPrice": 138.81,
+                        "chartPreviousClose": 150.57,
+                        "currentTradingPeriod": {
+                            "pre": {"start": 1000, "end": 2000},
+                            "regular": {"start": 2000, "end": 5000},
+                            "post": {"start": 5000, "end": 7000},
+                        },
+                    },
+                    "timestamp": [1200, 1500, None],
+                    "indicators": {"quote": [{"close": [132.0, 131.16, None]}]},
+                }
+            ]
+        }
+    }
+
+    # During pre-market (ts=1500) with live pre-market bar (ts=1500 >= 1000), use 131.16 vs regular close 138.81
+    pre_brief = _parse_yahoo_chart_payload("NVDA", chart_payload, now_ts=1500.0)
+    assert pre_brief["price"] == 131.16
+    assert pre_brief["previous_close"] == 138.81
+    assert pre_brief["currency"] == "USD"
+    assert pre_brief["exchange"] == "NMS"
+
+    # During post-market (ts=5500) BEFORE any post-market bar trades (last bar ts=1500 < 5000),
+    # do not misreport a pre/regular bar as post-market price
+    no_post_trade_brief = _parse_yahoo_chart_payload("NVDA", chart_payload, now_ts=5500.0)
+    assert no_post_trade_brief["price"] == 138.81
+    assert no_post_trade_brief["previous_close"] == 150.57
+
+    # Once a post-market bar arrives (ts=5400 >= post.start=5000), report it in POST & POSTPOST
+    post_payload = {
+        "chart": {
+            "result": [
+                {
+                    **chart_payload["chart"]["result"][0],
+                    "timestamp": [4800, 5400],
+                    "indicators": {"quote": [{"close": [138.81, 141.25]}]},
+                }
+            ]
+        }
+    }
+    post_brief = _parse_yahoo_chart_payload("NVDA", post_payload, now_ts=5600.0)
+    assert post_brief["price"] == 141.25
+    assert post_brief["previous_close"] == 138.81
+
+    postpost_brief = _parse_yahoo_chart_payload("NVDA", post_payload, now_ts=8500.0)
+    assert postpost_brief["price"] == 141.25
+    assert postpost_brief["previous_close"] == 138.81
+
+    # During regular session (ts=3000), use regularMarketPrice 138.81 vs chartPreviousClose 150.57
+    reg_brief = _parse_yahoo_chart_payload("NVDA", chart_payload, now_ts=3000.0)
+    assert reg_brief["price"] == 138.81
+    assert reg_brief["previous_close"] == 150.57
+
+    # If bar timestamps are missing in pre-market, do not assume stale closes are live pre-market prices
+    no_ts_brief = _parse_yahoo_chart_payload(
+        "NVDA",
+        {
+            "chart": {
+                "result": [
+                    {
+                        "meta": chart_payload["chart"]["result"][0]["meta"],
+                        "indicators": {"quote": [{"close": [132.0, 131.16]}]},
+                    }
+                ]
+            }
+        },
+        now_ts=1500.0,
+    )
+    assert no_ts_brief["price"] == 138.81
+    assert no_ts_brief["previous_close"] == 150.57
+
+    # Search fallback news uses integer providerPublishTime + link
+    normalized = _normalize_news_article(
+        "NVDA",
+        {
+            "uuid": "s1",
+            "title": "Nvidia Beat Q3 Earnings Forecasts",
+            "publisher": "Reuters",
+            "link": "https://example.com/nvda-q3",
+            "providerPublishTime": 1700000000,
+        },
+    )
+    assert normalized is not None
+    epoch, art = normalized
+    assert epoch == 1700000000.0
+    assert art["importance"] == "important"
+    assert art["published_at"].startswith("2023-11-14T")
+    assert art["url"] == "https://example.com/nvda-q3"
+
+
+def test_live_market_data_provider_uses_cookieless_yahoo_fallbacks_when_yfinance_fails(monkeypatch):
+    from trading_gpt.tools import research
+
+    class FailingTicker:
+        @property
+        def info(self):
+            raise RuntimeError("HTTP Error 401: Invalid Crumb")
+
+        def history(self, period: str = "1y"):
+            raise RuntimeError("HTTP Error 401: Invalid Crumb")
+
+        @property
+        def calendar(self):
+            raise RuntimeError("HTTP Error 401: Invalid Crumb")
+
+        @property
+        def news(self):
+            raise RuntimeError("HTTP Error 401: User is unable to access this feature")
+
+    class FailingSearch:
+        def __init__(self, *_args, **_kwargs):
+            raise RuntimeError("HTTP Error 401: Invalid Crumb")
+
+    monkeypatch.setattr(research.yf, "Ticker", lambda _sym: FailingTicker())
+    monkeypatch.setattr(research.yf, "Search", FailingSearch)
+
+    def fake_fetch_json(url: str) -> dict:
+        if "/v8/finance/chart/" in url and "interval=5m" in url:
+            return {
+                "chart": {
+                    "result": [
+                        {
+                            "meta": {
+                                "shortName": "NVIDIA Corp",
+                                "exchangeName": "NMS",
+                                "currency": "USD",
+                                "regularMarketPrice": 139.5,
+                                "chartPreviousClose": 135.0,
+                            },
+                            "timestamp": [1000, 1300],
+                            "indicators": {"quote": [{"close": [136.0, 139.5]}]},
+                        }
+                    ]
+                }
+            }
+        if "/v8/finance/chart/" in url and "range=1y" in url:
+            return {
+                "chart": {
+                    "result": [
+                        {
+                            "meta": {"shortName": "NVIDIA Corp", "currency": "USD"},
+                            "timestamp": [100, 200, 300],
+                            "indicators": {"quote": [{"close": [110.0, 125.0, 139.5]}]},
+                        }
+                    ]
+                }
+            }
+        if "/v1/finance/search" in url:
+            return {
+                "quotes": [{"symbol": "NVDA", "shortname": "NVIDIA Corp", "exchDisp": "NASDAQ"}],
+                "news": [{"uuid": "u1", "title": "NVDA Update", "link": "https://example.com/u1", "providerPublishTime": 1700000100}],
+            }
+        return {}
+
+    provider = research.LiveMarketDataProvider(json_fetcher=fake_fetch_json)
+
+    brief = provider.fetch_quote_brief("NVDA")
+    assert brief["price"] == 139.5
+    assert brief["previous_close"] == 135.0
+    assert brief["exchange"] == "NMS"
+
+    snap = provider.fetch_ticker_snapshot("NVDA")
+    assert snap["price"] == 139.5
+    assert snap["closes"] == [110.0, 125.0, 139.5]
+    assert snap["name"] == "NVIDIA Corp"
+
+    search_items = provider.search_market_quotes("NVDA")
+    assert search_items[0]["symbol"] == "NVDA"
+
+    news_items = provider.fetch_ticker_news("NVDA")
+    assert news_items[0]["uuid"] == "u1"
+
